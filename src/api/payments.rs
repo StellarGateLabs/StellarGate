@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 /// An error with an HTTP status, a stable machine-readable code, and a human message.
@@ -32,6 +33,10 @@ impl AppError {
 
     pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
     }
 
     pub fn unsupported_media_type(code: &'static str, message: impl Into<String>) -> Self {
@@ -373,6 +378,7 @@ pub async fn create(
 /// previously leaked which merchant an id belonged to and how much it was for.
 pub async fn get_by_id(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
@@ -384,20 +390,42 @@ pub async fn get_by_id(
         return Ok(Json(public_view(&payment)));
     };
 
+    let source_ip =
+        super::client_ip_key_from_parts(Some(peer), &headers, &state.config.trusted_proxy_cidrs);
+
     /* A credential was offered, so honour it rather than silently falling back
     to the public view — a typo'd or revoked key should say so, not quietly
-    return less data and leave the caller wondering why fields are missing. */
+    return less data and leave the caller wondering why fields are missing.
+    Auth outcomes are logged and counted the same way auth_middleware does it
+    so probing keys on this route is visible in logs/metrics (issue #1010). */
     match db::find_merchant_by_key(&state.pool, &key).await? {
-        Some(merchant_id) if merchant_id == payment.merchant_id => Ok(Json(to_json_with_network(&payment, &state.config.network))),
-        Some(_) => Err(AppError::not_found(
-            "payment_not_found",
-            "payment not found",
-        )),
-        None => Err(AppError::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid Authorization header",
-        )),
+        Some(merchant_id) if merchant_id == payment.merchant_id => {
+            tracing::debug!(%source_ip, %merchant_id, "auth succeeded");
+            state.auth_metrics.record_success();
+            Ok(Json(to_json(&payment)))
+        }
+        Some(_) => {
+            tracing::warn!(
+                %source_ip,
+                reason = "invalid_key",
+                "auth denied: API key did not match any merchant"
+            );
+            state.auth_metrics.record_failure_invalid_key();
+            Err(AppError::not_found("payment_not_found", "payment not found"))
+        }
+        None => {
+            tracing::warn!(
+                %source_ip,
+                reason = "invalid_key",
+                "auth denied: API key did not match any merchant"
+            );
+            state.auth_metrics.record_failure_invalid_key();
+            Err(AppError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid Authorization header",
+            ))
+        }
     }
 }
 
@@ -459,6 +487,42 @@ pub async fn list(
         ));
     }
 
+    // Validate and normalise created_after / created_before.
+    // Both must be RFC 3339 timestamps; they are converted to the UTC form
+    // stored in the database (%Y-%m-%dT%H:%M:%SZ) before binding.
+    let created_after = q
+        .created_after
+        .as_deref()
+        .map(parse_utc_timestamp)
+        .transpose()
+        .map_err(|_| {
+            AppError::bad_request(
+                "invalid_query",
+                "created_after must be an RFC 3339 timestamp (e.g. 2024-01-01T00:00:00Z)",
+            )
+        })?;
+
+    let created_before = q
+        .created_before
+        .as_deref()
+        .map(parse_utc_timestamp)
+        .transpose()
+        .map_err(|_| {
+            AppError::bad_request(
+                "invalid_query",
+                "created_before must be an RFC 3339 timestamp (e.g. 2024-01-01T00:00:00Z)",
+            )
+        })?;
+
+    if let (Some(ref after), Some(ref before)) = (&created_after, &created_before) {
+        if after > before {
+            return Err(AppError::bad_request(
+                "invalid_range",
+                "created_after must not be later than created_before",
+            ));
+        }
+    }
+
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     if let Some(raw_cursor) = &q.cursor {
@@ -470,8 +534,8 @@ pub async fn list(
             &state.pool,
             &merchant_id,
             q.status.as_deref(),
-            q.created_after.as_deref(),
-            q.created_before.as_deref(),
+            created_after.as_deref(),
+            created_before.as_deref(),
             limit,
             Some((&cursor_ts, &cursor_id)),
         )
@@ -498,8 +562,8 @@ pub async fn list(
             &state.pool,
             &merchant_id,
             q.status.as_deref(),
-            q.created_after.as_deref(),
-            q.created_before.as_deref(),
+            created_after.as_deref(),
+            created_before.as_deref(),
             limit,
             offset,
         )
@@ -574,84 +638,27 @@ async fn generate_unique_memo(pool: &db::Db) -> Result<String, AppError> {
     ))
 }
 
-/// Build a SEP-7 `web+stellar:pay` URI for `payment`.
-///
-/// The URI encodes the destination address, memo (as `MEMO_TEXT`), the
-/// stroop-exact amount, and—for issued assets—the asset code and issuer.
-/// For non-public networks the `network_passphrase` parameter is included so
-/// SEP-7-capable wallets submit the transaction on the correct network rather
-/// than silently signing for mainnet (issue #1012).
-///
-/// The amount is derived from the stored stroop count so floating-point
-/// rounding (the bug present in the dashboard's `buildSep7Uri`) cannot occur.
-pub fn build_sep7_uri(p: &db::Payment, network: &str) -> String {
-    use std::fmt::Write as _;
-
-    // Use the stroop-exact amount to avoid any floating-point rounding.
-    let amount_str = crate::money::parse_stroops(&p.amount)
-        .map(crate::money::stroops_to_string)
-        .unwrap_or_else(|| p.amount.clone());
-
-    let mut params = String::new();
-
-    // destination is always present.
-    let _ = write!(params, "destination={}", sep7_encode(&p.destination_address));
-
-    let _ = write!(params, "&amount={}", sep7_encode(&amount_str));
-
-    let asset = p.asset.to_uppercase();
-    if asset != "XLM" {
-        let _ = write!(params, "&asset_code={}", sep7_encode(&asset));
-        if let Some(issuer) = &p.asset_issuer {
-            let _ = write!(params, "&asset_issuer={}", sep7_encode(issuer));
-        }
-    }
-
-    if !p.memo.is_empty() {
-        let _ = write!(params, "&memo={}", sep7_encode(&p.memo));
-        params.push_str("&memo_type=MEMO_TEXT");
-    }
-
-    // Include the passphrase for every non-public network so wallets don't
-    // silently broadcast the transaction on mainnet (the dashboard had this
-    // bug — it always omitted the passphrase).
-    if network != "public" {
-        let passphrase = match network {
-            "testnet" => "Test SDF Network ; September 2015",
-            // Any other custom network must set its own passphrase via env;
-            // fall back to the testnet value so the URI at least indicates
-            // a non-mainnet context rather than omitting the parameter entirely.
-            _ => "Test SDF Network ; September 2015",
-        };
-        let _ = write!(params, "&network_passphrase={}", sep7_encode(passphrase));
-    }
-
-    format!("web+stellar:pay?{params}")
+/// Parse an RFC 3339 timestamp string and return it normalised to the UTC
+/// form used in the database (`%Y-%m-%dT%H:%M:%SZ`).  Sub-second precision
+/// and UTC offsets are accepted and converted; a bare date or any other
+/// non-RFC-3339 value returns `Err`.
+fn parse_utc_timestamp(raw: &str) -> Result<String, ()> {
+    let dt = time::OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| ())?;
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    // Format without sub-seconds, matching the stored %Y-%m-%dT%H:%M:%SZ form.
+    let formatted = utc.format(&Rfc3339).map_err(|_| ())?;
+    // Rfc3339 may include sub-seconds; keep only up to the seconds marker.
+    // The stored timestamps are always "…:SSZ", so truncate at that point.
+    let truncated = if let Some(pos) = formatted.find('.') {
+        format!("{}Z", &formatted[..pos])
+    } else {
+        // Already no sub-seconds; ensure it ends with Z (offset was +00:00).
+        formatted.replace("+00:00", "Z")
+    };
+    Ok(truncated)
 }
 
-/// Percent-encode a value for use as a SEP-7 query parameter.
-///
-/// Encodes all characters except unreserved URI characters (letters, digits,
-/// `-`, `_`, `.`, `~`) per RFC 3986. This matches how browsers and SEP-7
-/// reference implementations encode query values.
-fn sep7_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            other => {
-                out.push('%');
-                out.push(char::from_digit((other >> 4) as u32, 16).unwrap().to_ascii_uppercase());
-                out.push(char::from_digit((other & 0xf) as u32, 16).unwrap().to_ascii_uppercase());
-            }
-        }
-    }
-    out
-}
-
-fn to_json_with_network(p: &db::Payment, network: &str) -> Value {
+fn to_json(p: &db::Payment) -> Value {
     // Canonicalize amount: parse to stroops and format back to canonical form.
     // This ensures "10.00", "10.0", and "10" all serialize identically,
     // eliminating spurious string-based comparisons across responses.
@@ -710,25 +717,39 @@ fn to_json(p: &db::Payment) -> Value {
 /// attempted yet, gets `null` (rendered as "none"). Any delivery that has not
 /// succeeded — including `pending` — is reported as `"failing"` so a stuck or
 /// retrying webhook is visible rather than silently omitted.
+///
+/// Fetches the latest delivery status for the whole page in a single query
+/// rather than one query per payment.
 async fn attach_webhook_status(
     pool: &db::Db,
     payments: &[db::Payment],
     rows: &mut [Value],
 ) -> Result<(), AppError> {
+    let ids_with_webhook: Vec<&str> = payments
+        .iter()
+        .filter(|p| p.webhook_url.is_some())
+        .map(|p| p.id.as_str())
+        .collect();
+
+    if ids_with_webhook.is_empty() {
+        return Ok(());
+    }
+
+    let status_map =
+        db::latest_webhook_status_for_payments(pool, &ids_with_webhook).await?;
+
     for (payment, row) in payments.iter().zip(rows.iter_mut()) {
         if payment.webhook_url.is_none() {
             continue;
         }
-        let deliveries = db::list_webhook_deliveries(pool, &payment.id).await?;
-        let Some(latest) = deliveries.first() else {
-            continue;
-        };
-        let status = if latest.status == "delivered" {
-            "delivered"
-        } else {
-            "failing"
-        };
-        row["webhook_status"] = Value::String(status.to_string());
+        if let Some(status) = status_map.get(&payment.id) {
+            let display = if status == "delivered" {
+                "delivered"
+            } else {
+                "failing"
+            };
+            row["webhook_status"] = Value::String(display.to_string());
+        }
     }
     Ok(())
 }
@@ -839,13 +860,30 @@ pub async fn redeliver_webhook(
     audit row if the second attempt failed, permanently losing the evidence
     that the original delivery succeeded. Require explicit opt-in via
     `?force=true` so callers cannot hit this path accidentally. */
-    if delivery.status == "delivered" && !query.force.unwrap_or(false) {
+    let is_forced = query.force.unwrap_or(false);
+    if delivery.status == "delivered" && !is_forced {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             "already_delivered",
             "this webhook was already successfully delivered; \
              pass ?force=true to redeliver anyway",
         ));
+    }
+
+    /* Claim the row atomically before sending (issue #993). This prevents a
+    concurrent redrive worker tick from sending the same delivery simultaneously.
+    For already-delivered rows re-sent with force=true the row status is
+    "delivered" rather than "pending"/"failed", so we skip the claim — the
+    redrive worker never picks up delivered rows, so there is nothing to race. */
+    if !is_forced || delivery.status != "delivered" {
+        let claimed = db::claim_webhook_delivery(&state.pool, &delivery_id).await?;
+        if !claimed {
+            return Err(AppError::new(
+                StatusCode::CONFLICT,
+                "delivery_already_claimed",
+                "another send is already in progress for this delivery",
+            ));
+        }
     }
 
     // Re-validate the target on every redelivery — the delivery row may be old,
@@ -883,15 +921,25 @@ pub async fn redeliver_webhook(
         .send()
         .await;
 
-    let new_status = match result {
-        Ok(resp) if resp.status().is_success() => "delivered",
-        _ => "failed",
-    };
+    let succeeded = matches!(result, Ok(ref resp) if resp.status().is_success());
 
-    db::update_webhook_delivery(&state.pool, &delivery_id, new_status, delivery.attempts + 1)
+    if is_forced && delivery.status == "delivered" {
+        /* Issue #992: a forced redelivery of an already-delivered row must never
+        downgrade status to "failed". Use the status-preserving recorder that
+        only bumps manual_attempts on failure. */
+        db::record_forced_redeliver_outcome(&state.pool, &delivery_id, succeeded).await?;
+    } else {
+        let new_status = if succeeded { "delivered" } else { "failed" };
+        db::update_webhook_delivery(
+            &state.pool,
+            &delivery_id,
+            new_status,
+            delivery.attempts + 1,
+        )
         .await?;
+    }
 
-    if new_status == "delivered" {
+    if succeeded {
         Ok(StatusCode::OK)
     } else {
         Err(AppError::new(

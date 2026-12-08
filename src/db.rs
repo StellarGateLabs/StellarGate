@@ -73,7 +73,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             amount TEXT NOT NULL,
             asset TEXT NOT NULL DEFAULT 'XLM',
             asset_issuer TEXT,
-            status TEXT NOT NULL DEFAULT 'pending',
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'underpaid', 'expired')),
             webhook_url TEXT,
             tx_hash TEXT,
             paid_amount TEXT,
@@ -158,7 +158,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             url TEXT NOT NULL,
             payload TEXT NOT NULL,
             event_type TEXT,
-            status TEXT NOT NULL DEFAULT 'pending',
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
@@ -232,6 +232,22 @@ pub async fn migrate(pool: &Db) -> Result<()> {
         )
         .execute(&mut *tx)
         .await?;
+    }
+
+    /* `claimed_at` supports the atomic claim step (issue #993): the redrive
+    worker and manual redeliver both write `status = 'sending'` with this
+    timestamp before sending, so a concurrent second caller sees `status NOT IN
+    ('pending','failed')` and backs off. Stale `sending` rows left by a crash
+    are detected by comparing `claimed_at` against a grace window. */
+    let has_claimed_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('webhook_deliveries') WHERE name = 'claimed_at'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_claimed_at == 0 {
+        sqlx::query("ALTER TABLE webhook_deliveries ADD COLUMN claimed_at TEXT")
+            .execute(&mut *tx)
+            .await?;
     }
 
     /* Durable key/value state — used by the Horizon poller to persist its
@@ -497,6 +513,200 @@ pub async fn migrate(pool: &Db) -> Result<()> {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(&mut *tx)
             .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Statuses the API and the watcher write. The CHECK constraints keep any other
+/// value out of these tables: a row with an unknown status is handled by no
+/// query, so it is never swept, redriven or pruned.
+const PAYMENT_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
+const WEBHOOK_DELIVERY_STATUSES: [&str; 3] = ["pending", "delivered", "failed"];
+
+/// Final DDL for `payments`, used when rebuilding a table created before the
+/// CHECK existed. Matches the fresh-database statement in [`migrate`].
+const PAYMENTS_REBUILD_DDL: &str = "CREATE TABLE payments (
+            id TEXT PRIMARY KEY,
+            merchant_id TEXT NOT NULL DEFAULT 'anonymous',
+            destination_address TEXT NOT NULL,
+            memo TEXT NOT NULL UNIQUE,
+            amount TEXT NOT NULL,
+            asset TEXT NOT NULL DEFAULT 'XLM',
+            asset_issuer TEXT,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'underpaid', 'expired')),
+            webhook_url TEXT,
+            tx_hash TEXT,
+            paid_amount TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+        )";
+
+/// Final DDL for `webhook_deliveries`, used when rebuilding a table created
+/// before the CHECK existed.
+const WEBHOOK_DELIVERIES_REBUILD_DDL: &str = "CREATE TABLE webhook_deliveries (
+            id TEXT PRIMARY KEY,
+            payment_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            event_type TEXT,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_attempt TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            acknowledged_at TEXT,
+            manual_attempts INTEGER NOT NULL DEFAULT 0
+        )";
+
+const PAYMENTS_INDEXES: [&str; 4] = [
+    "CREATE INDEX IF NOT EXISTS idx_payments_memo ON payments(memo)",
+    "CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status)",
+    "CREATE INDEX IF NOT EXISTS idx_payments_created_id ON payments(created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_payments_status_expires_at ON payments(status, expires_at)
+         WHERE status IN ('pending', 'underpaid')",
+];
+
+const WEBHOOK_DELIVERIES_INDEXES: [&str; 2] = [
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_payment ON webhook_deliveries(payment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_redrive
+         ON webhook_deliveries(status, attempts, last_attempt, created_at)
+         WHERE status IN ('pending', 'failed')",
+];
+
+/// Rows whose status is outside the allowed set, as `(table, status, count)`.
+/// Empty when every row is valid.
+pub async fn out_of_set_statuses(pool: &Db) -> Result<Vec<(String, String, i64)>> {
+    let checks: Vec<(&str, &[&str])> = vec![
+        ("payments", &PAYMENT_STATUSES[..]),
+        ("webhook_deliveries", &WEBHOOK_DELIVERY_STATUSES[..]),
+    ];
+
+    let mut found = Vec::new();
+    for (table, allowed) in checks {
+        let placeholders = vec!["?"; allowed.len()].join(", ");
+        let sql = format!(
+            "SELECT status, COUNT(*) FROM {table} WHERE status NOT IN ({placeholders}) GROUP BY status"
+        );
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+        for status in allowed {
+            query = query.bind(*status);
+        }
+        for (status, count) in query.fetch_all(pool).await? {
+            found.push((table.to_string(), status, count));
+        }
+    }
+    Ok(found)
+}
+
+/// True when `table` exists and its stored DDL has no status CHECK.
+async fn lacks_status_check(pool: &Db, table: &str) -> Result<bool> {
+    let ddl: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table)
+            .fetch_optional(pool)
+            .await?;
+    Ok(ddl.is_some_and(|sql| !sql.contains("CHECK (status IN")))
+}
+
+/// Adds the status CHECK to tables created before it existed.
+///
+/// Reports every row whose status is outside the allowed set. When any such row
+/// exists, the constraint is not added: the rebuild would fail on that row, and
+/// the row is what needs fixing. The warning names each offending value.
+pub async fn enforce_status_checks(pool: &Db) -> Result<()> {
+    let out_of_set = out_of_set_statuses(pool).await?;
+    if !out_of_set.is_empty() {
+        for (table, status, count) in &out_of_set {
+            tracing::warn!(
+                table = %table,
+                status = %status,
+                count,
+                "rows with a status outside the allowed set; status CHECK not added"
+            );
+        }
+        return Ok(());
+    }
+
+    if lacks_status_check(pool, "payments").await? {
+        rebuild_table(pool, "payments", PAYMENTS_REBUILD_DDL, &PAYMENTS_INDEXES).await?;
+    }
+    if lacks_status_check(pool, "webhook_deliveries").await? {
+        rebuild_table(
+            pool,
+            "webhook_deliveries",
+            WEBHOOK_DELIVERIES_REBUILD_DDL,
+            &WEBHOOK_DELIVERIES_INDEXES,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `table` from `create` and copies every row across.
+///
+/// Runs with foreign keys off on one connection. Dropping `payments` with them
+/// on would cascade-delete its deliveries. Foreign keys are switched back on
+/// afterwards whether or not the rebuild succeeded.
+async fn rebuild_table(pool: &Db, table: &str, create: &str, indexes: &[&str]) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await?;
+
+    let outcome = rebuild_on(&mut *conn, table, create, indexes).await;
+
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await?;
+    outcome
+}
+
+/// The transactional body of [`rebuild_table`]: copy, drop, create, restore,
+/// index, then `foreign_key_check`. Commits only if the check is clean.
+async fn rebuild_on(
+    conn: &mut sqlx::SqliteConnection,
+    table: &str,
+    create: &str,
+    indexes: &[&str],
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+
+    sqlx::query(&format!(
+        "CREATE TEMP TABLE {table}_rebuild_src AS SELECT * FROM {table}"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(&format!("DROP TABLE {table}"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(create).execute(&mut *tx).await?;
+
+    let columns: Vec<String> =
+        sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .fetch_all(&mut *tx)
+            .await?;
+    let column_list = columns.join(", ");
+    sqlx::query(&format!(
+        "INSERT INTO {table} ({column_list}) SELECT {column_list} FROM temp.{table}_rebuild_src"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(&format!("DROP TABLE temp.{table}_rebuild_src"))
+        .execute(&mut *tx)
+        .await?;
+
+    for index in indexes {
+        sqlx::query(index).execute(&mut *tx).await?;
+    }
+
+    if !sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut *tx)
+        .await?
+        .is_empty()
+    {
+        anyhow::bail!("foreign key check failed after rebuilding {table}");
     }
 
     tx.commit().await?;
@@ -1058,7 +1268,7 @@ pub async fn update_webhook_delivery(
     attempts: i64,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
+        "UPDATE webhook_deliveries SET status = ?, attempts = ?, claimed_at = NULL, last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
     )
     .bind(status)
     .bind(attempts)
@@ -1066,6 +1276,80 @@ pub async fn update_webhook_delivery(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Record the outcome of a forced manual redelivery (issue #992).
+///
+/// Unlike `update_webhook_delivery`, this never downgrades a row whose status
+/// is already `"delivered"`:
+/// - On success, writes `status = "delivered"` unconditionally (fine — it was
+///   already delivered).
+/// - On failure, only increments `manual_attempts` and updates `last_attempt`;
+///   it leaves `status` and `attempts` exactly as they were, so a previously
+///   delivered row stays `"delivered"` and is never re-eligible for the redrive
+///   worker.
+///
+/// Returns `true` when the row was updated (always, unless the id doesn't
+/// exist).
+pub async fn record_forced_redeliver_outcome(
+    pool: &Db,
+    id: &str,
+    succeeded: bool,
+) -> Result<()> {
+    if succeeded {
+        // A successful forced redelivery is unambiguously good — write
+        // delivered unconditionally.
+        sqlx::query(
+            "UPDATE webhook_deliveries
+                SET status = 'delivered',
+                    manual_attempts = manual_attempts + 1,
+                    last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+              WHERE id = ?",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+    } else {
+        // Failed forced redelivery: bump manual_attempts only, never touch
+        // status/attempts, so a delivered row cannot become eligible for the
+        // redrive worker.
+        sqlx::query(
+            "UPDATE webhook_deliveries
+                SET manual_attempts = manual_attempts + 1,
+                    last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+              WHERE id = ?",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Atomically claim a delivery row for sending (issue #993).
+///
+/// Transitions `status` from `pending` or `failed` to `sending`, but only if
+/// the row is currently in one of those two states. Returns `true` when the
+/// claim succeeded (this goroutine owns the row), `false` when another caller
+/// won the race (or the row is already delivered/sending).
+///
+/// A claimed row must be released by calling `update_webhook_delivery` with
+/// the final outcome. Stale `sending` rows — left behind by a crash —
+/// are expired back to `pending` by callers that also check
+/// `claimed_at` against a grace window before considering them stuck.
+pub async fn claim_webhook_delivery(pool: &Db, id: &str) -> Result<bool> {
+    let affected = sqlx::query(
+        "UPDATE webhook_deliveries
+            SET status = 'sending',
+                claimed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+          WHERE id = ?
+            AND status IN ('pending', 'failed')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1087,6 +1371,10 @@ pub struct WebhookDelivery {
     /// acknowledged it. `None` means nobody has looked at it yet, which is
     /// what keeps a terminal failure exempt from retention (issue #319).
     pub acknowledged_at: Option<String>,
+    /// When this row was claimed for sending (issue #993). Set to `now` by
+    /// `claim_webhook_delivery`; cleared (set to NULL) on final outcome write.
+    /// Used to detect stale `sending` rows left by a crash.
+    pub claimed_at: Option<String>,
     pub created_at: String,
 }
 
@@ -1136,6 +1424,7 @@ fn row_to_webhook_delivery(row: &sqlx::sqlite::SqliteRow) -> WebhookDelivery {
         manual_attempts: row.get("manual_attempts"),
         last_attempt: row.get("last_attempt"),
         acknowledged_at: row.get("acknowledged_at"),
+        claimed_at: row.get("claimed_at"),
         created_at: normalize_ts(&row.get::<String, _>("created_at")),
     }
 }
@@ -1169,7 +1458,7 @@ pub async fn list_redrivable_deliveries(
     backoff_max_secs: i64,
 ) -> Result<Vec<WebhookDelivery>> {
     let rows = sqlx::query(
-        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, created_at
+        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, claimed_at, created_at
          FROM webhook_deliveries
          WHERE status IN ('pending', 'failed')
            AND attempts < ?
@@ -1194,7 +1483,7 @@ pub async fn list_redrivable_deliveries(
 /// Get all webhook deliveries for a payment, ordered by created_at descending.
 pub async fn list_webhook_deliveries(pool: &Db, payment_id: &str) -> Result<Vec<WebhookDelivery>> {
     let rows = sqlx::query(
-        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, created_at
+        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, claimed_at, created_at
          FROM webhook_deliveries WHERE payment_id = ? ORDER BY created_at DESC",
     )
     .bind(payment_id)
@@ -1204,10 +1493,52 @@ pub async fn list_webhook_deliveries(pool: &Db, payment_id: &str) -> Result<Vec<
     Ok(rows.iter().map(row_to_webhook_delivery).collect())
 }
 
+/// Return the latest delivery status for each payment in `payment_ids`,
+/// fetching only `payment_id` and `status` (not the full payload blobs).
+/// Payments with no delivery rows are absent from the result.
+pub async fn latest_webhook_status_for_payments(
+    pool: &Db,
+    payment_ids: &[&str],
+) -> Result<std::collections::HashMap<String, String>> {
+    if payment_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    // Build a single query with an IN-list.  SQLite has a default
+    // SQLITE_LIMIT_VARIABLE_NUMBER of 999; a page is capped at 100 rows so
+    // this is always safe.
+    let placeholders = payment_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT payment_id, status
+           FROM webhook_deliveries AS wd
+          WHERE payment_id IN ({placeholders})
+            AND created_at = (
+                  SELECT MAX(created_at) FROM webhook_deliveries
+                   WHERE payment_id = wd.payment_id
+                )"
+    );
+    let mut q = sqlx::query(&sql);
+    for id in payment_ids {
+        q = q.bind(id);
+    }
+    let rows = q.fetch_all(pool).await?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        use sqlx::Row;
+        let pid: String = row.get("payment_id");
+        let status: String = row.get("status");
+        map.insert(pid, status);
+    }
+    Ok(map)
+}
+
 /// Get a specific webhook delivery by id.
 pub async fn get_webhook_delivery(pool: &Db, id: &str) -> Result<Option<WebhookDelivery>> {
     let row = sqlx::query(
-        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, created_at
+        "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, claimed_at, created_at
          FROM webhook_deliveries WHERE id = ?",
     )
     .bind(id)
@@ -1275,16 +1606,14 @@ fn hash_api_key(raw: &str) -> String {
 ///
 /// The raw key must be shown to the caller once; it is not recoverable.
 ///
-/// `merchants.api_key_hash` is written for backward compatibility with
-/// databases created before `api_keys` existed; the column is nullable and
-/// nothing reads it any more — authentication goes through `api_keys` so that
-/// rotation and revocation work — and it is not maintained as keys change.
+/// `merchants.api_key_hash` exists only for backward compatibility with
+/// databases created before `api_keys` became the source of truth.  New
+/// merchants leave it NULL; authentication goes exclusively through `api_keys`.
 pub async fn create_merchant(pool: &Db, id: &str, raw_key: &str, prefix: &str) -> Result<String> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query("INSERT INTO merchants (id, api_key_hash) VALUES (?, ?)")
+    sqlx::query("INSERT INTO merchants (id) VALUES (?)")
         .bind(id)
-        .bind(hash_api_key(raw_key))
         .execute(&mut *tx)
         .await?;
 
