@@ -83,15 +83,23 @@ pub fn is_valid_amount(input: &str) -> bool {
 ///
 /// Trailing fractional zeros are stripped so the result is compact:
 /// `10_000_000` → `"1"`, `15_500_000` → `"1.55"`, `5_000_000` → `"0.5"`.
+///
+/// Negative values are formatted with a single leading `-`:
+/// `-5` → `"-0.0000005"`, `-15_000_000` → `"-1.5"`.
 pub fn stroops_to_string(stroops: i64) -> String {
-    let whole = stroops / STROOPS_PER_UNIT;
-    let frac = stroops % STROOPS_PER_UNIT;
+    // Work on the magnitude so `%` never yields a negative fractional part.
+    // `unsigned_abs` also handles `i64::MIN` without overflowing.
+    let sign = if stroops < 0 { "-" } else { "" };
+    let abs = stroops.unsigned_abs();
+    let per_unit = STROOPS_PER_UNIT.unsigned_abs();
+    let whole = abs / per_unit;
+    let frac = abs % per_unit;
     if frac == 0 {
-        format!("{whole}")
+        format!("{sign}{whole}")
     } else {
         let padded = format!("{frac:07}");
         let trimmed = padded.trim_end_matches('0');
-        format!("{whole}.{trimmed}")
+        format!("{sign}{whole}.{trimmed}")
     }
 }
 
@@ -133,6 +141,16 @@ mod tests {
         assert_eq!(stroops_to_string(5_000_000), "0.5");
         assert_eq!(stroops_to_string(1), "0.0000001");
         assert_eq!(stroops_to_string(105_000_000), "10.5");
+    }
+
+    #[test]
+    fn stroops_to_string_handles_negative_values() {
+        assert_eq!(stroops_to_string(0), "0");
+        assert_eq!(stroops_to_string(-5), "-0.0000005");
+        assert_eq!(stroops_to_string(-10_000_000), "-1");
+        assert_eq!(stroops_to_string(-15_000_000), "-1.5");
+        assert_eq!(stroops_to_string(-15_500_000), "-1.55");
+        assert_eq!(stroops_to_string(i64::MIN), "-922337203685.4775808");
     }
 
     #[test]
