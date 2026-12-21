@@ -1018,18 +1018,49 @@ paths:
             open for up to this many seconds and return as soon as it leaves
             `pending` (settled, underpaid or expired). `0` or omitted answers
             immediately. Values above 30 are capped at 30.
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+          description: >-
+            Conditional request (issue #1199). Pass the `ETag` a previous
+            response for this id returned. The ETag is derived from the
+            payment's `status` and `updated_at`, so it only changes when the
+            row does; a match is answered with `304 Not Modified` and no body.
+            Checkout pages polling this endpoint should send the stored ETag
+            on every poll and refresh it from each `200`/`304` response.
+          example: '"p-pending-2026-04-29T15:00:00Z"'
       responses:
         "200":
           description: >-
             Payment found. The schema depends on the credential: the full
             Payment for the owning merchant, PublicPaymentView for an
-            anonymous caller.
+            anonymous caller. Every `200` carries an `ETag` for the exact
+            representation served and `Cache-Control: no-cache`, so clients
+            may store the body but must revalidate it with `If-None-Match`
+            before reuse.
+          headers:
+            ETag:
+              description: Validator for this representation; changes only when the payment's status or updated_at changes.
+              schema:
+                type: string
+            Cache-Control:
+              description: Always `no-cache` on this route — storing is allowed, reuse without revalidation is not.
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/Payment"
                   - $ref: "#/components/schemas/PublicPaymentView"
+        "304":
+          description: >-
+            Not Modified. The `If-None-Match` value still matches the payment's
+            current `ETag`, so the caller already holds this representation and
+            the body is omitted (issue #1199). Repeats the `ETag` and the same
+            `Cache-Control: no-cache`.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2107,6 +2138,22 @@ components:
           example: GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5
         status:
           $ref: "#/components/schemas/PaymentStatus"
+        webhook_events:
+          type: [array, "null"]
+          items:
+            type: string
+            enum:
+              - payment.completed
+              - payment.overpaid
+              - payment.underpaid
+              - payment.expired
+              - payment.unexpected
+          description: >-
+            Event names this intent delivers to its `webhook_url`
+            (issue #1257). `null` — the default — subscribes the URL to every
+            event, which is the behaviour intents created before the field
+            existed keep. An empty array keeps the URL on record but delivers
+            nothing to it.
         tx_hash:
           type: [string, "null"]
           description: On-chain transaction hash once settled
@@ -2124,6 +2171,10 @@ components:
             network passphrase so a SEP-7-capable wallet can prefill and submit
             the payment directly (issue #1012).
           example: "web+stellar:pay?destination=GDEST&amount=10&memo=A1B2C3D4&memo_type=MEMO_TEXT&network_passphrase=Test%20SDF%20Network%20%3B%20September%202015"
+        network:
+          type: string
+          enum: [testnet, public]
+          description: Stellar network the intent is priced on.
         paid_amount:
           type: [string, "null"]
           description: Cumulative amount received
@@ -2187,11 +2238,17 @@ components:
         amount:
           type: string
           description: >-
-            Positive decimal, up to 7 decimal places. May also be bounded by
-            the deployment's MAX_PAYMENT_AMOUNT / MIN_PAYMENT_AMOUNT
-            configuration (optionally per asset); exceeding a configured
-            bound returns 400 amount_out_of_range naming the limit.
-          example: "10.00"
+            Positive decimal string matching ^(0|[1-9][0-9]*)(\.[0-9]{1,7})?$
+            with no surrounding whitespace (issue #1187): exactly one integer
+            part without leading zeros, and at most 7 decimal places. Loose
+            forms the format could once be written in — "5.", ".5", "0005",
+            " 5" — are rejected with 400 invalid_amount, because the
+            canonicalized amount echoed back would otherwise differ from what
+            the client sent. May also be bounded by the deployment's
+            MAX_PAYMENT_AMOUNT / MIN_PAYMENT_AMOUNT configuration (optionally
+            per asset); exceeding a configured bound returns 400
+            amount_out_of_range naming the limit.
+          example: "10.50"
         price:
           type: object
           additionalProperties: false
@@ -2218,11 +2275,49 @@ components:
             leave this out. Pass `asset` explicitly if your gateway accepts
             more than one asset. A misspelled field name (e.g. `assset`) is
             rejected as unknown_field rather than silently defaulted.
+        accept:
+          type: array
+          description: >-
+            Multi-asset form (issue #1204): every `(asset, amount)` pair the
+            intent settles for. Cannot be combined with `asset`, `amount` or
+            `price`. Each entry's amount follows the same strict decimal
+            format as `amount`.
+          items:
+            type: object
+            additionalProperties: false
+            required: [asset, amount]
+            properties:
+              asset:
+                type: string
+                example: USDC
+              amount:
+                type: string
+                example: "10.50"
         webhook_url:
           type: string
           format: uri
           description: Webhook endpoint URL. Must be HTTPS in production.
           example: https://yourapp.com/webhooks/stellar
+        webhook_events:
+          type: array
+          items:
+            type: string
+            enum:
+              - payment.completed
+              - payment.overpaid
+              - payment.underpaid
+              - payment.expired
+              - payment.unexpected
+          description: >-
+            Optional per-intent subscription list (issue #1257): only these
+            events are dispatched to `webhook_url`. Omit it — or pass `null` —
+            to receive every event, which stays the default so new event types
+            keep arriving at existing receivers exactly as before. Duplicates
+            are collapsed and unknown names are rejected with 400
+            invalid_webhook_events listing the valid ones. Pass an empty array
+            to record the URL without delivering anything to it. The list is
+            echoed back on the created intent.
+          example: [payment.completed]
 
     ListPaymentsResponse:
       type: object
@@ -2449,7 +2544,8 @@ components:
             values currently include unauthorized, internal_error,
             invalid_request, unknown_field, unsupported_media_type,
             payload_too_large, unsupported_asset, invalid_amount,
-            amount_out_of_range, invalid_webhook_url, invalid_status,
+            amount_out_of_range, invalid_webhook_url, invalid_webhook_events,
+            invalid_status,
             invalid_cursor, invalid_limit, invalid_offset,
             conflicting_pagination, payment_not_found,
             delivery_not_found, rate_limit_exceeded, not_found, webhook_target_blocked,

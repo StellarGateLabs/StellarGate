@@ -53,6 +53,43 @@ body, so they are covered by the HMAC signature.
   and `payment.underpaid` can each fire more than once for the same payment
   with different amounts.
 
+## Choosing which events you receive
+
+By default an intent's `webhook_url` receives **every** event type above, and
+will keep receiving new event types as the gateway starts emitting them. A
+receiver that only cares about one or two of them can opt out per intent
+(issue #1257): pass a `webhook_events` array when creating the payment.
+
+```json
+POST /v1/payments
+{
+  "amount": "10.50",
+  "asset": "XLM",
+  "webhook_url": "https://yourapp.com/webhooks/stellar",
+  "webhook_events": ["payment.completed"]
+}
+```
+
+- Allowed names are exactly the dispatchable events documented above:
+  `payment.completed`, `payment.overpaid`, `payment.underpaid`,
+  `payment.expired`, `payment.unexpected`. An unknown name is rejected at
+  creation with `400 invalid_webhook_events` listing the valid ones, so a
+  typo cannot silently mute your endpoint, and duplicates are collapsed.
+- Omitting `webhook_events` (or sending `null`) keeps the default: **all
+  events**. That is also what intents created before the field existed do,
+  so upgrading introduces no change in behaviour.
+- An unsubscribed event is skipped outright: no delivery row is written, no
+  attempt is made, and nothing appears in the intent's webhook delivery
+  listing for it. `payment.unexpected` deserves special thought before you
+  exclude it — it is the only signal that funds arrived which must be
+  refunded to the payer.
+- An empty array records the URL but delivers nothing to it.
+- `webhook.test` from `POST /v1/webhooks/test` is never affected by a
+  subscription list; it is a receiver test, not an intent event.
+
+The stored list is echoed back as `webhook_events` on the intent, so a client
+can confirm what it subscribed to.
+
 ## Event Types
 
 StellarGate fires exactly one event when a payment settles, determined by comparing received amount to requested amount:

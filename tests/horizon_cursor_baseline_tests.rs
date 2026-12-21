@@ -96,6 +96,7 @@ async fn make_state(horizon_url: String) -> Arc<AppState> {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 
@@ -120,6 +121,7 @@ async fn create_backdated_pending(
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs: 365 * 24 * 3600, // long TTL: the sweeper must not race the test
         },
     )

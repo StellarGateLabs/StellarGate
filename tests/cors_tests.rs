@@ -110,6 +110,7 @@ async fn strict_cors_server() -> TestServer {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     }))
     .into_make_service_with_connect_info::<std::net::SocketAddr>();
     TestServer::new(router)

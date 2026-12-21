@@ -1493,6 +1493,7 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
     };
     let body = crate::metrics::render(
         &state.webhook_metrics,
+        &state.webhook_delivery_state,
         &state.auth_metrics,
         &state.task_health,
         &state.horizon_metrics,
@@ -2093,6 +2094,7 @@ mod tests {
             http_metrics: crate::metrics::HttpMetrics::new(),
             payment_metrics: crate::metrics::PaymentMetrics::new(),
             task_health: crate::TaskHealth::new(),
+            webhook_delivery_state: crate::metrics::WebhookDeliveryState::new(),
         })
     }
 

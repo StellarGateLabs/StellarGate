@@ -741,7 +741,7 @@ curl -X POST http://localhost:3000/v1/payments \
 
 ```json
 {
-  "error": "invalid request body: Failed to deserialize the JSON body into the target type: unknown field `assset`, expected one of `amount`, `asset`, `webhook_url`",
+  "error": "invalid request body: Failed to deserialize the JSON body into the target type: unknown field `assset`, expected one of `amount`, `asset`, `price`, `accept`, `webhook_url`, `webhook_events`",
   "code": "unknown_field"
 }
 ```
@@ -789,7 +789,8 @@ later would silently change the behaviour of requests that appeared to work.
 | `unsupported_media_type` | `415` | `Content-Type` is not `application/json` |
 | `payload_too_large` | `413` | Request body exceeds the configured maximum size (`MAX_BODY_BYTES`) |
 | `unsupported_asset` | `400` | Asset is not in `ACCEPTED_ASSETS` |
-| `invalid_amount` | `400` | Not a positive decimal with ≤ 7 decimal places |
+| `invalid_amount` | `400` | Amount is not a positive decimal string in the strict request format: `^(0|[1-9][0-9]*)(\.[0-9]{1,7})?$`, no surrounding whitespace, no leading zeros, ≤ 7 decimal places |
+| `invalid_webhook_events` | `400` | `webhook_events` named an event this gateway never dispatches |
 | `invalid_webhook_url` | `400` | Malformed, disallowed scheme, over 2048 chars, or SSRF-rejected |
 | `invalid_status` | `400` | `status` filter is not a recognized value |
 | `invalid_cursor` | `400` | `cursor` could not be decoded |
@@ -960,9 +961,12 @@ Create a payment intent. Requires a merchant API key; the merchant is taken from
 
 | Field | Type | Required | Constraints |
 |---|---|---|---|
-| `amount` | string | ✅ | Positive decimal, ≤ 7 decimal places |
-| `asset` | string | ❌ | Must be in `ACCEPTED_ASSETS`. Defaults to `XLM`. The issuer configured for that code is resolved at creation time and returned as `asset_issuer`; it is not accepted in the request. |
+| `amount` | string | ✅ | Positive decimal string matching `^(0|[1-9][0-9]*)(\.[0-9]{1,7})?$`, no surrounding whitespace (issue #1187). Loose forms such as `"5."`, `".5"`, `"0005"` or `" 5"` are rejected with `400 invalid_amount` — the canonicalized amount echoed back must equal what you sent. |
+| `asset` | string | ❌ | Must be in `ACCEPTED_ASSETS`. Defaults to the first configured accepted asset. The issuer configured for that code is resolved at creation time and returned as `asset_issuer`; it is not accepted in the request. |
+| `price` | object | ❌ | `{ currency, amount }` fiat price converted into `asset` at the configured rate; use instead of `amount`. |
+| `accept` | array | ❌ | Multi-asset intent (issue #1204): `{asset, amount}` pairs it settles for. See [multi-asset intents](docs/multi-asset-intents.md). |
 | `webhook_url` | string | ❌ | ≤ 2048 chars; scheme must be allowed; HTTPS required on `public`; SSRF-checked |
+| `webhook_events` | array | ❌ | Event names to deliver to `webhook_url` (issue #1257): `payment.completed`, `payment.overpaid`, `payment.underpaid`, `payment.expired`, `payment.unexpected`. Omitted or `null` means **all** events — the default, so existing receivers keep getting every event type. Unknown names are rejected with `400 invalid_webhook_events`. |
 
 Any other field is rejected with `400` `unknown_field` — see [Error
 Envelope](#error-envelope). In particular there is no `merchant_id` field: the
@@ -984,6 +988,7 @@ merchant comes from the API key and cannot be overridden by the body.
   "amount": "10",
   "asset": "XLM",
   "asset_issuer": null,
+  "webhook_events": null,
   "status": "pending",
   "payment_uri": "web+stellar:pay?destination=GBBD47IF6LWK7P7...&amount=10&memo=A1B2C3D4&memo_type=MEMO_TEXT&network_passphrase=Test%20SDF%20Network%20%3B%20September%202015",
   "created_at": "2026-04-29T15:00:00Z",
@@ -1025,6 +1030,7 @@ curl http://localhost:3000/payments/$ID -H "Authorization: Bearer $API_KEY"
   "amount": "10",
   "asset": "XLM",
   "asset_issuer": null,
+  "webhook_events": null,
   "status": "pending",
   "tx_hash": null,
   "paid_amount": null,
@@ -1062,6 +1068,19 @@ browser history, so treat anything on that response as effectively public.
 | `completed` | Fully paid (includes overpayment) |
 | `underpaid` | Partially paid; still watched for a top-up |
 | `expired` | TTL elapsed before payment arrived; no longer watched |
+
+**Conditional requests (issue #1199).** Every response on this route carries an
+`ETag` derived from the payment's `status` and `updated_at`, plus
+`Cache-Control: no-cache` — storing is allowed, reuse without revalidation is
+not. Pollers should echo the stored tag as `If-None-Match`; while the tag still
+matches, the gateway answers `304 Not Modified` with the same validators and
+no body, so a checkout page polling every few seconds pays an empty response
+until the payer actually pays.
+
+```bash
+ETag='"p-pending-2026-04-29T15:00:00Z"'
+curl -i http://localhost:3000/v1/payments/$ID -H "If-None-Match: $ETag"   # → 304
+```
 
 ---
 
@@ -1607,6 +1626,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 |---|---|---|
 | `stellargate_auth_attempts_total` | counter | Labelled by `outcome`, and `reason` on failure (`missing_key`, `invalid_key`) |
 | `stellargate_webhook_deliveries_total` | counter | Delivery outcomes |
+| `stellargate_webhook_deliveries` | gauge | Rows currently held in `webhook_deliveries`, labelled `status="pending|sending|failed|delivered"`. Refreshed periodically from a `COUNT … GROUP BY status`, so rows stuck in `sending` — a crash mid-send or a blocked target claimed before dispatch — are visible as a growing gauge rather than only when a merchant complains (issue #1258). |
+| `stellargate_webhook_delivery_sending_age_seconds` | gauge | Age of the oldest webhook delivery currently claimed for sending; omitted while nothing is in `sending` (issue #1258). |
 | `stellargate_webhook_retries_total` | counter | Retry attempts |
 | `stellargate_webhook_delivery_latency_ms` | histogram | End-to-end delivery latency |
 | `stellargate_tasks_started_total` | counter | Background task starts (including restarts) |

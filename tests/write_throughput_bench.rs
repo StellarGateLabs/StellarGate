@@ -79,6 +79,7 @@ async fn measures_sustained_payment_creation_throughput() {
                         asset: "XLM",
                         asset_issuer: None,
                         webhook_url: None,
+                        webhook_events: None,
                         ttl_secs: 3600,
                     },
                 )
