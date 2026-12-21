@@ -5,7 +5,7 @@ use axum::{
         ConnectInfo, Extension, FromRequest, FromRequestParts, OptionalFromRequest, Path, Query,
         Request, State,
     },
-    http::{HeaderMap, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -176,35 +176,49 @@ where
     }
 }
 
+/// One entry of the `accept` array: an `(asset, amount)` pair the intent also
+/// takes (issue #1204).
+#[derive(Deserialize)]
+pub struct AcceptEntry {
+    pub asset: String,
+    pub amount: String,
+}
+
+/// A fiat `price` the intent's amount is derived from at the configured rate.
+#[derive(Deserialize)]
+pub struct PriceRequest {
+    pub amount: String,
+    pub currency: String,
+}
+
 #[derive(Deserialize)]
 pub struct CreatePaymentRequest {
-    pub amount: String,
+    /// Only used without `accept`/`price`: the amount of the single asset.
+    pub amount: Option<String>,
     pub asset: Option<String>,
+    pub accept: Option<Vec<AcceptEntry>>,
+    pub price: Option<PriceRequest>,
     pub webhook_url: Option<String>,
 }
 
-pub async fn create(
-    State(state): State<Arc<AppState>>,
-    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    JsonBody(body): JsonBody<CreatePaymentRequest>,
-) -> Result<(StatusCode, Json<Value>), AppError> {
-    let accepted = &state.config.accepted_assets;
-    /* When the client omits `asset`, default to the first configured accepted
-    asset rather than a hard-coded XLM: a USDC-only gateway must not reject a
-    request the client never made in XLM (issue #1186). */
-    let requested = body
-        .asset
-        .clone()
-        .or_else(|| accepted.first().map(|a| a.code.clone()))
-        .unwrap_or_default();
-    /* Resolve the *whole* asset identity, not just the code: the issuer is
-    persisted with the intent so the pair can be audited, reported to the
-    merchant, and reconciled against an external ledger later (issue #223).
-    Where the allow-list carries two entries for one code, the first wins —
-    the same entry the previous code-only check would have accepted. */
-    let Some(accepted_asset) = resolve_accepted_asset(accepted, &requested) else {
+/// Resolve a single requested asset code against the allow-list, preserving the
+/// issuer so the pair is a complete asset identity (issue #223). When the
+/// client omits `asset`, default to the first configured accepted asset rather
+/// than a hard-coded XLM: a USDC-only gateway must not reject a request the
+/// client never made in XLM (issue #1186).
+fn resolve_asset<'a>(
+    accepted: &'a [AcceptedAsset],
+    requested: &str,
+) -> Result<&'a AcceptedAsset, AppError> {
+    let requested = if requested.is_empty() {
+        accepted
+            .first()
+            .map(|a| a.code.as_str())
+            .unwrap_or_default()
+    } else {
+        requested
+    };
+    resolve_accepted_asset(accepted, requested).ok_or_else(|| {
         let codes = accepted
             .iter()
             .map(|a| a.code.as_str())
@@ -212,9 +226,18 @@ pub async fn create(
             .join(", ");
         AppError::bad_request(
             "unsupported_asset",
-            format!("unsupported asset '{}'; supported: {}", requested, codes),
-        ));
-    }
+            format!("unsupported asset '{requested}'; supported: {codes}"),
+        )
+    })
+}
+
+/// Validate an `accept` array and turn it into the intent's accepted pairs.
+/// Codes are upper-cased to match the allow-list, duplicates are rejected, and
+/// each amount must be a positive number with at most 7 decimal places.
+fn resolve_accepted_pairs(
+    accepted: &[AcceptedAsset],
+    entries: &[AcceptEntry],
+) -> Result<Vec<db::AcceptedPair>, AppError> {
     let mut pairs: Vec<db::AcceptedPair> = Vec::with_capacity(entries.len());
     for entry in entries {
         let asset = entry.asset.to_uppercase();
@@ -301,13 +324,33 @@ async fn created_json(
     Ok(view)
 }
 
+/// Response header set on idempotent replays (issue #1252): the Stripe /
+/// IETF-draft convention that lets a client or proxy tell a replayed create
+/// from a fresh one without diffing status codes.
+const IDEMPOTENT_REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
+
+/// Serialize a create response, tagging replays with
+/// `Idempotent-Replayed: true`.
+fn create_response(status: StatusCode, replayed: bool, view: Value) -> Response {
+    if replayed {
+        (
+            [(IDEMPOTENT_REPLAYED, HeaderValue::from_static("true"))],
+            status,
+            Json(view),
+        )
+            .into_response()
+    } else {
+        (status, Json(view)).into_response()
+    }
+}
+
 pub async fn create(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<CreatePaymentRequest>,
-) -> Result<(StatusCode, Json<Value>), AppError> {
+) -> Result<Response, AppError> {
     /* The intent's pairs: the whole asset identity (code and issuer) is kept,
     not just the code, so it can be audited, reported to the merchant, and
     reconciled against an external ledger later (issue #223). `pairs[0]` is the
@@ -325,7 +368,7 @@ pub async fn create(
             (resolve_accepted_pairs(&state.config.accepted_assets, entries)?, None)
         }
         None => {
-            let asset = body.asset.as_deref().unwrap_or("XLM").to_uppercase();
+            let asset = body.asset.clone().unwrap_or_default().to_uppercase();
             let accepted_asset = resolve_asset(&state.config.accepted_assets, &asset)?;
             let (amount, quote) = match (&body.amount, &body.price) {
                 (Some(amount), None) => {
@@ -338,7 +381,8 @@ pub async fn create(
                     (amount.clone(), None)
                 }
                 (None, Some(price)) => {
-                    let (amount, quote) = quote_price(&state.config.fiat_rates, &asset, price)?;
+                    let (amount, quote) =
+                        quote_price(&state.config.fiat_rates, &accepted_asset.code, price)?;
                     (amount, Some(quote))
                 }
                 _ => {
@@ -349,7 +393,7 @@ pub async fn create(
                 }
             };
             let pair = db::AcceptedPair {
-                asset,
+                asset: accepted_asset.code.clone(),
                 asset_issuer: accepted_asset.issuer.clone(),
                 amount,
             };
@@ -419,15 +463,18 @@ pub async fn create(
         .filter(|k| !k.is_empty());
 
     /* If we've already seen this key for this merchant, return the original
-    payment with 200 instead of creating a new one. If the mapped payment row
-    is missing (e.g. a previous winner crashed after inserting the key but
-    before creating the payment), delete the stale mapping and proceed. */
+    payment with 200 instead of creating a new one, marked as a replay via the
+    `Idempotent-Replayed: true` response header (issue #1252). If the mapped
+    payment row is missing (e.g. a previous winner crashed after inserting the
+    key but before creating the payment), delete the stale mapping and
+    proceed. */
     if let Some(key) = idempotency_key
         && let Some(existing_id) =
             db::find_payment_id_by_idempotency_key(&state.pool, &merchant_id, key).await?
     {
         if let Some(payment) = db::get_payment(&state.pool, &existing_id).await? {
-            return Ok((StatusCode::OK, Json(created_json(&state.pool, &payment, &state.config.network).await?)));
+            let view = created_json(&state.pool, &payment, &state.config.network).await?;
+            return Ok(create_response(StatusCode::OK, true, view));
         }
         sqlx::query("DELETE FROM idempotency_keys WHERE merchant_id = ? AND idempotency_key = ?")
             .bind(&merchant_id)
@@ -449,7 +496,8 @@ pub async fn create(
             for it with a short retry loop and then return that payment. */
             for _ in 0..50 {
                 if let Some(payment) = db::get_payment(&state.pool, &canonical_id).await? {
-                    return Ok((StatusCode::OK, Json(created_json(&state.pool, &payment, &state.config.network).await?)));
+                    let view = created_json(&state.pool, &payment, &state.config.network).await?;
+                    return Ok(create_response(StatusCode::OK, true, view));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -472,9 +520,9 @@ pub async fn create(
             merchant_id: &merchant_id,
             destination_address: &state.config.gateway_public,
             memo: &memo,
-            amount: &body.amount,
-            asset: &accepted_asset.code,
-            asset_issuer: accepted_asset.issuer.as_deref(),
+            amount: &primary.amount,
+            asset: &primary.asset,
+            asset_issuer: primary.asset_issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
         },
@@ -482,6 +530,10 @@ pub async fn create(
         stored,
     )
     .await?;
+
+    // Fresh create only: lifecycle counter on /metrics (replays reuse the row
+    // they originally minted and are not new payments).
+    state.payment_metrics.record_created();
 
     let source_ip =
         super::client_ip_key_from_parts(Some(peer), &headers, &state.config.trusted_proxy_cidrs);
@@ -500,7 +552,21 @@ pub async fn create(
         "payment created"
     );
 
-    Ok((StatusCode::CREATED, Json(created_json(&state.pool, &payment, &state.config.network).await?)))
+    /* Issue #1256: opt-in `payment.created` event, dispatched off the request
+    path so POST /v1/payments never waits on an outbound webhook. Only fires
+    when the deployment enabled WEBHOOK_EMIT_PAYMENT_CREATED and the intent
+    carries a webhook_url; settlement/expiry/unexpected-payment events are
+    unchanged. */
+    if state.config.webhook_emit_payment_created && payment.webhook_url.is_some() {
+        let dispatch_state = state.clone();
+        let created = payment.clone();
+        tokio::spawn(async move {
+            crate::webhook::dispatch(&dispatch_state, &created, "payment.created", None).await;
+        });
+    }
+
+    let view = created_json(&state.pool, &payment, &state.config.network).await?;
+    Ok(create_response(StatusCode::CREATED, false, view))
 }
 
 /// Find the configured asset a client's `requested` code refers to.
@@ -675,6 +741,9 @@ pub struct ListQuery {
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub webhook_status: Option<String>,
+    /// `desc` (default) or `asc`; anything else is rejected so a typo does not
+    /// silently flip pagination direction.
+    pub order: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -913,6 +982,33 @@ fn parse_utc_timestamp(raw: &str) -> Result<String, ()> {
     Ok(truncated)
 }
 
+/// Serialize a payment for the API, labelling the network the gateway serves so
+/// a receiver integrating two gateways can tell a testnet record from a
+/// mainnet one without a second lookup.
+fn to_json_with_network(p: &db::Payment, network: &str) -> Value {
+    json!({
+        "id": p.id,
+        "merchant_id": p.merchant_id,
+        "destination_address": p.destination_address,
+        "memo": p.memo,
+        "amount": p.amount,
+        "asset": p.asset,
+        "asset_issuer": p.asset_issuer,
+        "status": p.status,
+        "webhook_url": p.webhook_url,
+        "tx_hash": p.tx_hash,
+        "paid_amount": p.paid_amount,
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+        "expires_at": p.expires_at,
+        "price_currency": p.price_currency,
+        "price_amount": p.price_amount,
+        "quote_rate": p.quote_rate,
+        "quoted_at": p.quoted_at,
+        "network": network,
+    })
+}
+
 /// Legacy alias kept so internal call sites that do not yet carry the network
 /// string still compile. New code should call [`to_json_with_network`].
 #[allow(dead_code)]
@@ -1142,19 +1238,27 @@ pub async fn redeliver_webhook(
         .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "webhook_target_blocked", "webhook target is not allowed"))?;
 
     /* Claim the row atomically before sending (issue #993). This prevents a
-    concurrent redrive worker tick from sending the same delivery simultaneously.
-    For already-delivered rows re-sent with force=true the row status is
-    "delivered" rather than "pending"/"failed", so we skip the claim — the
-    redrive worker never picks up delivered rows, so there is nothing to race. */
-    if !is_forced || delivery.status != "delivered" {
-        let claimed = db::claim_webhook_delivery(&state.pool, &delivery_id).await?;
-        if !claimed {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "delivery_already_claimed",
-                "another send is already in progress for this delivery",
-            ));
-        }
+    concurrent redrive worker tick — or another manual redelivery — from
+    sending the same delivery simultaneously.
+
+    Issue #1259: forced redeliveries of an already-delivered row are serialized
+    too. They previously skipped the claim entirely, so two racing `?force=true`
+    requests (a dashboard double-click, a retrying client) both sent the event,
+    each with a fresh signature that passes receiver replay checks. A forced
+    redelivery claims through a status-preserving compare-and-set on
+    `claimed_at`, so the loser gets the same `409 delivery_already_claimed`
+    as every other concurrent send. */
+    let claimed = if is_forced && delivery.status == "delivered" {
+        db::claim_forced_redelivery(&state.pool, &delivery_id).await?
+    } else {
+        db::claim_webhook_delivery(&state.pool, &delivery_id).await?
+    };
+    if !claimed {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "delivery_already_claimed",
+            "another send is already in progress for this delivery",
+        ));
     }
 
     /* Re-send the original payload, re-signed with a fresh timestamp so the
@@ -1234,6 +1338,42 @@ mod tests {
             quote_rate: None,
             quoted_at: None,
         }
+    }
+
+    /* ── Claim kind selection (issue #1259) ──────────────────────────────
+    A forced redelivery of a delivered row claims via the status-preserving
+    `claimed_at` compare-and-set; every other redelivery claims by moving the
+    row to `sending`. Both losers of a race get `409 delivery_already_claimed`. */
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ClaimKind {
+        StatusTransition,
+        ClaimedAt,
+    }
+
+    fn forced_claim_kind(is_forced: bool, status: &str) -> ClaimKind {
+        if is_forced && status == "delivered" {
+            ClaimKind::ClaimedAt
+        } else {
+            ClaimKind::StatusTransition
+        }
+    }
+
+    #[test]
+    fn forced_redelivery_of_delivered_row_uses_claimed_at_claim() {
+        assert_eq!(forced_claim_kind(true, "delivered"), ClaimKind::ClaimedAt);
+    }
+
+    #[test]
+    fn every_other_redelivery_uses_status_transition_claim() {
+        assert_eq!(
+            forced_claim_kind(true, "failed"),
+            ClaimKind::StatusTransition
+        );
+        assert_eq!(
+            forced_claim_kind(false, "delivered"),
+            ClaimKind::StatusTransition
+        );
     }
 
     // ── Asset code resolution (issue #1185) ───────────────────────────────

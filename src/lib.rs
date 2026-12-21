@@ -417,6 +417,10 @@ pub struct AppState {
     /// Payment lifecycle counters and settlement-latency histogram. Exposed
     /// via `GET /metrics`.
     pub payment_metrics: metrics::PaymentMetrics,
+    /// Rate limiter rejection counters, labelled by bucket. Exposed via
+    /// `GET /metrics` as `stellargate_rate_limited_total{bucket="..."}`
+    /// (issue #1253).
+    pub rate_limit_metrics: metrics::RateLimitMetrics,
     /// Background task health: tracks started, stopped, and failed task counts
     /// for monitoring and alerting.
     pub task_health: TaskHealth,

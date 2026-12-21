@@ -65,6 +65,20 @@ setup and its signature verification without paying on-chain. The payload is
 headers as real events. It is not stored in webhook deliveries, so it does not appear in
 `GET /v1/payments/{id}/webhooks`.
 
+### `payment.created`
+
+Opt-in: only emitted when `WEBHOOK_EMIT_PAYMENT_CREATED=true` and the intent
+was created with a `webhook_url`. Fired when a new payment intent is minted, so
+systems that create intents from several services (or through the dashboard)
+learn about them event-driven instead of polling `GET /v1/payments`. Dispatched
+off the request path, so it never adds latency to `POST /v1/payments`. The
+payload is the standard payment event body (see `payment.completed`) with
+`event: "payment.created"`; `status` is `pending`, `tx_hash` and `paid_amount`
+are `null`. Receivers that only fulfil orders on settlement should keep
+listening for `payment.completed`/`payment.underpaid`/`payment.overpaid` and
+treat this one as an inventory/provisioning signal. Off by default, so existing
+receivers never see a new event type.
+
 ### `payment.completed`
 
 Fired when cumulative payment equals the requested amount exactly.

@@ -107,6 +107,8 @@ struct RateLimitState {
     /// from `Config` at startup so the middleware can attribute each request
     /// to the real client (issue #330).
     trusted_proxies: Vec<IpNet>,
+    /// Per-bucket 429 counters shared with `GET /metrics` (issue #1253).
+    metrics: crate::metrics::RateLimitMetrics,
 }
 
 const X_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
@@ -114,7 +116,11 @@ const X_RATELIMIT_REMAINING: HeaderName = HeaderName::from_static("x-ratelimit-r
 const X_RATELIMIT_RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
 
 impl RateLimitState {
-    fn new(requests_per_sec: u32, trusted_proxies: Vec<IpNet>) -> Self {
+    fn new(
+        requests_per_sec: u32,
+        trusted_proxies: Vec<IpNet>,
+        metrics: crate::metrics::RateLimitMetrics,
+    ) -> Self {
         let limiters = Cache::builder()
             .max_capacity(RATE_LIMITER_MAX_KEYS)
             .time_to_idle(RATE_LIMITER_IDLE_TTL)
@@ -123,6 +129,7 @@ impl RateLimitState {
             requests_per_sec: requests_per_sec.max(1),
             limiters,
             trusted_proxies,
+            metrics,
         }
     }
 }
@@ -148,10 +155,13 @@ impl RateLimitState {
 struct MerchantRedeliverLimitState {
     requests_per_sec: u32,
     limiters: Cache<String, Arc<governor::DefaultDirectRateLimiter>>,
+    /// Per-bucket 429 counter shared with `GET /metrics` (issue #1253), keyed
+    /// under the `merchant_redeliver` bucket label.
+    metrics: crate::metrics::RateLimitMetrics,
 }
 
 impl MerchantRedeliverLimitState {
-    fn new(requests_per_sec: u32) -> Self {
+    fn new(requests_per_sec: u32, metrics: crate::metrics::RateLimitMetrics) -> Self {
         let limiters = Cache::builder()
             .max_capacity(RATE_LIMITER_MAX_KEYS)
             .time_to_idle(RATE_LIMITER_IDLE_TTL)
@@ -159,6 +169,7 @@ impl MerchantRedeliverLimitState {
         Self {
             requests_per_sec: requests_per_sec.max(1),
             limiters,
+            metrics,
         }
     }
 }
@@ -187,6 +198,8 @@ async fn merchant_redeliver_limit_middleware(
     });
 
     if let Err(not_until) = limiter.check() {
+        // Counted under the per-merchant redeliver bucket (issue #1253).
+        limit.metrics.record_rejected("merchant_redeliver");
         let wait = not_until.wait_time_from(DefaultClock::default().now());
         let retry_after = retry_after_secs(wait);
         let quota = governor::Quota::per_second(
@@ -218,13 +231,16 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
     let rate_limit = RateLimitState::new(
         state.config.rate_limit_requests_per_sec,
         state.config.trusted_proxy_cidrs.clone(),
+        state.rate_limit_metrics.clone(),
     );
     // Constructed once and shared across both the `/v1` and legacy mounts
     // (`api_v1` is called for each) so a merchant's quota is a single pool
     // regardless of which prefix they call through — matching how the IP-keyed
     // `rate_limit` bucket above is already shared across both mounts.
-    let merchant_redeliver_limit =
-        MerchantRedeliverLimitState::new(state.config.rate_limit_requests_per_sec);
+    let merchant_redeliver_limit = MerchantRedeliverLimitState::new(
+        state.config.rate_limit_requests_per_sec,
+        state.rate_limit_metrics.clone(),
+    );
     let request_timeout = Duration::from_secs(state.config.request_timeout_secs);
     let hsts = hsts_value(&state.config.network);
 
@@ -1060,6 +1076,9 @@ async fn rate_limit_middleware(
                 return response;
             }
             Err(not_until) => {
+                /* Count the rejection under its bucket (issue #1253): a 429
+                outside the logs is invisible to operators and alerting. */
+                rate_limit.metrics.record_rejected(bucket);
                 let wait = not_until.wait_time_from(DefaultClock::default().now());
                 let retry_after = retry_after_secs(wait);
                 let reset = reset_secs(not_until.quota(), 0, wait);
@@ -1372,6 +1391,7 @@ fn build_cors(cfg: &crate::config::Config) -> CorsLayer {
             HeaderName::from_static("x-request-id"),
             HeaderName::from_static("deprecation"),
             HeaderName::from_static("link"),
+            HeaderName::from_static("idempotent-replayed"),
             header::RETRY_AFTER,
             X_RATELIMIT_LIMIT,
             X_RATELIMIT_REMAINING,
@@ -1498,6 +1518,7 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
         &state.horizon_metrics,
         &state.http_metrics,
         &state.payment_metrics,
+        &state.rate_limit_metrics,
         &db_snap,
         &state.trustline_metrics,
     );
@@ -2050,6 +2071,7 @@ mod tests {
             payment_ttl_secs: 3600,
             fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 1000,
+            webhook_emit_payment_created: false,
             db_pool_max_connections: 5,
             max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
@@ -2092,6 +2114,7 @@ mod tests {
             trustline_metrics: crate::metrics::TrustlineMetrics::new(),
             http_metrics: crate::metrics::HttpMetrics::new(),
             payment_metrics: crate::metrics::PaymentMetrics::new(),
+            rate_limit_metrics: crate::metrics::RateLimitMetrics::new(),
             task_health: crate::TaskHealth::new(),
         })
     }

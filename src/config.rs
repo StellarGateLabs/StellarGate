@@ -207,6 +207,10 @@ pub struct Config {
     /// Maximum number of requests per second allowed per client IP before the
     /// rate-limit middleware responds with `429 Too Many Requests`.
     pub rate_limit_requests_per_sec: u32,
+    /// Opt-in `payment.created` webhook event (issue #1256): emit the intent
+    /// creation event off the request path. Off by default so existing
+    /// receivers never see a new event type.
+    pub webhook_emit_payment_created: bool,
     /// Maximum number of SQLite connections in the pool.
     /// WAL mode allows one writer + many readers, so keeping this modest avoids
     /// contention. Defaults to 10.
@@ -412,6 +416,7 @@ impl Config {
             poll_max_pages_per_cycle: parse_env("POLL_MAX_PAGES_PER_CYCLE", 50)?,
             payment_ttl_secs: parse_env("PAYMENT_TTL_SECS", 3600)?,
             rate_limit_requests_per_sec: parse_env("RATE_LIMIT_REQUESTS_PER_SEC", 10)?,
+            webhook_emit_payment_created: parse_env("WEBHOOK_EMIT_PAYMENT_CREATED", false)?,
             db_pool_max_connections: parse_env("DB_POOL_MAX_CONNECTIONS", 10)?,
             max_active_api_keys_per_merchant: parse_env("MAX_ACTIVE_API_KEYS_PER_MERCHANT", 10)?,
             db_busy_timeout_ms: parse_env("DB_BUSY_TIMEOUT_MS", 5000)?,
@@ -960,6 +965,10 @@ impl std::fmt::Debug for Config {
                 "rate_limit_requests_per_sec",
                 &self.rate_limit_requests_per_sec,
             )
+            .field(
+                "webhook_emit_payment_created",
+                &self.webhook_emit_payment_created,
+            )
             .field("db_pool_max_connections", &self.db_pool_max_connections)
             .field(
                 "max_active_api_keys_per_merchant",
@@ -1199,6 +1208,7 @@ mod tests {
             payment_ttl_secs: 3600,
             fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
+            webhook_emit_payment_created: false,
             db_pool_max_connections: 10,
             max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
@@ -1687,6 +1697,7 @@ mod tests {
             payment_ttl_secs: 3600,
             fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
+            webhook_emit_payment_created: false,
             db_pool_max_connections: 10,
             max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,

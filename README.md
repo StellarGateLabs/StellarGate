@@ -485,6 +485,7 @@ skipped are logged at `info` on every first run.
 | `WEBHOOK_SECRET` | HMAC-SHA256 signing secret. Must be **≥ 32 characters**; known placeholder values are rejected at boot. | — |
 | `ALLOWED_WEBHOOK_SCHEMES` | Comma-separated URL schemes accepted for `webhook_url`; only `http` and `https` are allowed, case-insensitively (`HTTPS` is fine). Any other scheme, or an empty list, aborts boot (issue #971). HTTPS is enforced on `public` regardless of this value. | `https` |
 | `WEBHOOK_RETRY_ATTEMPTS` | Inline delivery attempts | `3` |
+| `WEBHOOK_EMIT_PAYMENT_CREATED` | Opt in to the `payment.created` event (issue #1256): fire a webhook when an intent is created, dispatched off the request path. Off by default, so existing receivers never see a new event type. | `false` |
 | `WEBHOOK_RETRY_DELAY_MS` | **Base** delay between inline retries — the first step of an exponential, jittered schedule, not a fixed interval | `5000` |
 | `WEBHOOK_RETRY_MAX_DELAY_MS` | Ceiling on one inline retry delay. Must be `≥` `WEBHOOK_RETRY_DELAY_MS`. | `60000` |
 | `WEBHOOK_TIMEOUT_SECS` | Per-attempt timeout; each retry is bounded independently | `10` |
@@ -593,7 +594,14 @@ client's payment quota, or vice versa. The client IP is resolved per
 | `payments` | `POST /payments` | `RATE_LIMIT_REQUESTS_PER_SEC` × 1 |
 | `merchants` | `POST /merchants` | `RATE_LIMIT_REQUESTS_PER_SEC` × 1 |
 | `redeliver` | `POST /payments/:id/webhooks/:delivery_id/redeliver` | `RATE_LIMIT_REQUESTS_PER_SEC` × 1 |
+| `merchant_redeliver` | the redeliver route again, keyed by merchant id | `RATE_LIMIT_REQUESTS_PER_SEC` × 1 |
 | `default` | everything else, including all other `GET` routes | `RATE_LIMIT_REQUESTS_PER_SEC` × 5 |
+
+Every rejection is counted per bucket on `GET /metrics` as
+`stellargate_rate_limited_total{bucket="payments|merchants|redeliver|merchant_redeliver|default"}`
+(issue #1253), so a too-low `RATE_LIMIT_REQUESTS_PER_SEC` — or a single client
+hammering one bucket — is visible to operators and alerting without parsing
+access logs.
 
 `/health`, `/ready` and `/metrics` are **not** in any bucket — they are exempt
 from rate limiting entirely, not merely given a generous one. They are cheap,
@@ -803,6 +811,7 @@ later would silently change the behaviour of requests that appeared to work.
 | `delivery_not_found` | `404` | No such delivery for that payment |
 | `webhook_target_blocked` | `400` | Redelivery target rejected by the SSRF guard |
 | `already_delivered` | `409` | Delivery was already successfully delivered; pass `?force=true` to redeliver anyway |
+| `delivery_already_claimed` | `409` | Another send — including another forced redelivery — is already in flight for this delivery (issue #1259) |
 | `webhook_delivery_failed` | `502` | Receiver returned a non-success response |
 | `rate_limit_exceeded` | `429` | Per-IP bucket limit exceeded |
 | `idempotency_conflict` | `409` | Concurrent creates raced on one idempotency key; retry |
@@ -975,6 +984,12 @@ merchant comes from the API key and cannot be overridden by the body.
 | `Idempotency-Key` | ❌ | Client-chosen key, scoped per merchant. Reuse returns the original intent with `200 OK` instead of creating a duplicate. |
 
 **`201 Created`** (or **`200 OK`** on an idempotency-key hit)
+
+Replayed creates additionally carry the response header
+**`Idempotent-Replayed: true`** (the Stripe / IETF `idempotency-key` draft
+convention), so clients and proxies can tell a replay from a fresh create
+without comparing status codes. The header is exposed via CORS for
+browser-based callers. A fresh create never carries it.
 
 ```json
 {
@@ -1390,6 +1405,7 @@ Every on-chain payment matched by memo, destination, and asset resolves as follo
 
 | Scenario | `status` | Event | `delta` |
 |---|---|---|---|
+| Intent created (`WEBHOOK_EMIT_PAYMENT_CREATED=true`) | `pending` | `payment.created` (opt-in, issue #1256) | — |
 | Paid exactly | `completed` | `payment.completed` | — |
 | Paid **more** than requested | `completed` | `payment.overpaid` | excess to refund |
 | Paid **less** than requested | `underpaid` | `payment.underpaid` | shortfall owed |

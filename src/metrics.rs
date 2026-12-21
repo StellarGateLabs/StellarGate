@@ -479,6 +479,78 @@ impl Default for HttpMetrics {
 const SETTLEMENT_LATENCY_BUCKETS_SECS: &[u64] =
     &[1, 5, 15, 30, 60, 120, 300, 600, 1_800, 3_600, 7_200];
 
+/// Rate-limit rejection counters, labelled by limiter bucket (issue #1253).
+///
+/// A 429 previously left no trace outside access logs, so an operator could
+/// neither tell whether `RATE_LIMIT_REQUESTS_PER_SEC` was too low for real
+/// traffic nor see a single client hammering one bucket. Bucket names are the
+/// static strings `rate_limited_bucket` classifies requests into — no
+/// request-derived data, per the label-safety rules above.
+#[derive(Clone)]
+pub struct RateLimitMetrics {
+    inner: Arc<RateLimitMetricsInner>,
+}
+
+struct RateLimitMetricsInner {
+    payments: AtomicU64,
+    merchants: AtomicU64,
+    redeliver: AtomicU64,
+    default: AtomicU64,
+    merchant_redeliver: AtomicU64,
+}
+
+impl Default for RateLimitMetricsInner {
+    fn default() -> Self {
+        Self {
+            payments: AtomicU64::new(0),
+            merchants: AtomicU64::new(0),
+            redeliver: AtomicU64::new(0),
+            default: AtomicU64::new(0),
+            merchant_redeliver: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RateLimitMetrics {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RateLimitMetricsInner::default()),
+        }
+    }
+
+    /// Count one rejected request in `bucket`. Unknown bucket names are
+    /// counted nowhere rather than panic: the middleware's bucket strings are
+    /// compile-time constants, so an unknown value can only be a programming
+    /// error, and metrics must never take a request path down with it.
+    pub fn record_rejected(&self, bucket: &str) {
+        let counter = match bucket {
+            "payments" => &self.inner.payments,
+            "merchants" => &self.inner.merchants,
+            "redeliver" => &self.inner.redeliver,
+            "merchant_redeliver" => &self.inner.merchant_redeliver,
+            _ => &self.inner.default,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rejected(&self, bucket: &str) -> u64 {
+        let counter = match bucket {
+            "payments" => &self.inner.payments,
+            "merchants" => &self.inner.merchants,
+            "redeliver" => &self.inner.redeliver,
+            "merchant_redeliver" => &self.inner.merchant_redeliver,
+            _ => &self.inner.default,
+        };
+        counter.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for RateLimitMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Payment lifecycle counters and settlement-latency histogram, so payment
 /// creation and settlement throughput/latency are queryable facts on
 /// `/metrics` rather than only visible via `GET /payments` polling or log
@@ -838,6 +910,7 @@ pub fn render(
     horizon: &HorizonMetrics,
     http: &HttpMetrics,
     payments: &PaymentMetrics,
+    rate_limits: &RateLimitMetrics,
     db: &DbSnapshot,
     trustlines: &TrustlineMetrics,
 ) -> String {
@@ -909,6 +982,21 @@ pub fn render(
         "stellargate_auth_attempts_total{{outcome=\"failure\",reason=\"internal_error\"}} {}\n",
         auth.failure_internal_error()
     ));
+
+    // stellargate_rate_limited_total — counter vec by rate-limit bucket
+    // (issue #1253): every 429 the limiter returns is counted per bucket, so
+    // a too-low RATE_LIMIT_REQUESTS_PER_SEC and a single hammering client are
+    // both visible without parsing access logs.
+    out.push_str(
+        "# HELP stellargate_rate_limited_total Requests rejected with 429 by the rate limiter, per bucket.\n",
+    );
+    out.push_str("# TYPE stellargate_rate_limited_total counter\n");
+    for bucket in ["payments", "merchants", "redeliver", "merchant_redeliver", "default"] {
+        out.push_str(&format!(
+            "stellargate_rate_limited_total{{bucket=\"{bucket}\"}} {}\n",
+            rate_limits.rejected(bucket)
+        ));
+    }
 
     // stellargate_horizon_records_skipped_total — counter vec by reason
     out.push_str(
@@ -1329,6 +1417,7 @@ mod tests {
             horizon,
             http,
             payments,
+            &RateLimitMetrics::new(),
             db,
             &TrustlineMetrics::new(),
         )
@@ -1365,6 +1454,7 @@ mod tests {
             &HorizonMetrics::new(),
             &http,
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
         );
 
@@ -1406,6 +1496,7 @@ mod tests {
             &HorizonMetrics::new(),
             &http,
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
         );
 
@@ -1470,6 +1561,40 @@ mod tests {
         assert!(rendered.contains("stellargate_payment_settlement_latency_seconds_sum 90"));
     }
 
+    // ── RateLimitMetrics (issue #1253) ───────────────────────────────────
+
+    #[test]
+    fn rate_limited_rejections_are_counted_per_bucket_and_rendered() {
+        let rate_limits = RateLimitMetrics::new();
+        rate_limits.record_rejected("payments");
+        rate_limits.record_rejected("payments");
+        rate_limits.record_rejected("merchant_redeliver");
+
+        let rendered = render_all(
+            &WebhookMetrics::new(),
+            &AuthMetrics::new(),
+            &crate::TaskHealth::new(),
+            &HorizonMetrics::new(),
+            &HttpMetrics::new(),
+            &PaymentMetrics::new(),
+            &empty_db_snapshot(),
+        );
+
+        assert!(
+            rendered.contains("stellargate_rate_limited_total{bucket=\"payments\"} 2"),
+            "payments-bucket rejections must render as a per-bucket counter:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("stellargate_rate_limited_total{bucket=\"merchant_redeliver\"} 1"),
+            "merchant_redeliver-bucket rejections must render too:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("stellargate_rate_limited_total{bucket=\"redeliver\"} 0"),
+            "every bucket must render, including untouched ones:\n{rendered}"
+        );
+    }
+
     // ── HorizonMetrics cursor age ────────────────────────────────────────
 
     #[test]
@@ -1486,6 +1611,7 @@ mod tests {
             &horizon,
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
         );
         assert!(
@@ -1511,6 +1637,7 @@ mod tests {
             &horizon,
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
         );
         assert!(rendered.contains("# TYPE stellargate_horizon_repeated_cursor_4xx_total counter"));
@@ -1552,6 +1679,7 @@ mod tests {
             &HorizonMetrics::new(),
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
         );
         assert!(
@@ -1836,6 +1964,7 @@ mod tests {
             &HorizonMetrics::new(),
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
             &trustlines,
         );
@@ -1858,6 +1987,7 @@ mod tests {
             &HorizonMetrics::new(),
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
             &trustlines,
         );
@@ -1880,6 +2010,7 @@ mod tests {
             &HorizonMetrics::new(),
             &HttpMetrics::new(),
             &PaymentMetrics::new(),
+            &RateLimitMetrics::new(),
             &empty_db_snapshot(),
             &trustlines,
         );

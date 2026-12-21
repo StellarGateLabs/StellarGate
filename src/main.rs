@@ -12,7 +12,8 @@ use stellargate::{
     config::{Config, ListenerMode},
     db, expiry, horizon,
     metrics::{
-        AuthMetrics, HorizonMetrics, HttpMetrics, PaymentMetrics, TrustlineMetrics, WebhookMetrics,
+        AuthMetrics, HorizonMetrics, HttpMetrics, PaymentMetrics, RateLimitMetrics,
+        TrustlineMetrics, WebhookMetrics,
     },
     retention,
     supervise,
@@ -116,6 +117,7 @@ async fn main() -> Result<()> {
         trustline_metrics: TrustlineMetrics::new(),
         http_metrics: HttpMetrics::new(),
         payment_metrics: PaymentMetrics::new(),
+        rate_limit_metrics: RateLimitMetrics::new(),
         task_health: TaskHealth::new(),
         config: cfg,
     });
