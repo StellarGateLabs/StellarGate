@@ -99,6 +99,7 @@ async fn make_state(horizon_url: String, stream_idle_timeout_secs: u64) -> Arc<A
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 
@@ -207,6 +208,7 @@ async fn stalled_stream_is_detected_and_reconnected() {
     };
     let rendered = stellargate::metrics::render(
         &state.webhook_metrics,
+        &state.webhook_delivery_state,
         &state.auth_metrics,
         &state.task_health,
         &state.horizon_metrics,

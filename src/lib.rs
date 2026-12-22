@@ -396,6 +396,9 @@ pub struct AppState {
     /// histogram. Exposed via `GET /metrics` so operators can see delivery
     /// success rate, retry volume, and failure spikes at a glance.
     pub webhook_metrics: metrics::WebhookMetrics,
+    /// Periodically-sampled webhook delivery table state (issue #1258):
+    /// per-status row counts and the age of the oldest `sending` claim.
+    pub webhook_delivery_state: metrics::WebhookDeliveryState,
     /// Auth middleware outcome counters: success/failure (by reason) counts.
     /// Exposed via `GET /metrics` so credential-stuffing or misconfigured
     /// clients are visible without grepping logs.

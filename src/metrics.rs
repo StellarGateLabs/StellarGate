@@ -150,6 +150,83 @@ impl Default for WebhookMetrics {
     }
 }
 
+/// Periodically-sampled snapshot of the `webhook_deliveries` table's shape
+/// (issue #1258): how many rows sit in each status, and how old the oldest
+/// in-progress claim is.
+///
+/// The counters above only ever move *forward* on events this process
+/// observes, so a row that is claimed for sending and then abandoned — a
+/// crash mid-send, or a target that blocks after the claim — is invisible in
+/// `/metrics`. This state is refreshed from a cheap
+/// `SELECT status, COUNT(*) … GROUP BY status` by a background worker, so a
+/// growing pile of stuck rows becomes a queryable fact instead of something a
+/// merchant has to complain about first.
+///
+/// `delivered` is a terminal state, not a stuck one, but exporting it costs
+/// one more line and lets the gauge set be reconciled against the outcome
+/// counters.
+#[derive(Clone)]
+pub struct WebhookDeliveryState {
+    inner: Arc<WebhookDeliveryStateInner>,
+}
+
+struct WebhookDeliveryStateInner {
+    counts: Mutex<HashMap<String, i64>>,
+    /// Age of the oldest `sending` claim in seconds, or a negative sentinel
+    /// when nothing is currently claimed.
+    oldest_sending_claim_age_secs: AtomicI64,
+}
+
+/// Sentinel stored when no delivery is currently claimed for sending, so the
+/// gauge can be omitted rather than reported as a misleading zero.
+pub const NO_SENDING_CLAIM: i64 = -1;
+
+impl WebhookDeliveryState {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(WebhookDeliveryStateInner {
+                counts: Mutex::new(HashMap::new()),
+                oldest_sending_claim_age_secs: AtomicI64::new(NO_SENDING_CLAIM),
+            }),
+        }
+    }
+
+    /// Replace the per-status counts with a fresh `GROUP BY status` result.
+    pub fn set_counts(&self, counts: Vec<(String, i64)>) {
+        let mut guard = lock_or_recover(&self.inner.counts, "webhook delivery status counts");
+        guard.clear();
+        guard.extend(counts);
+    }
+
+    /// Record the age of the oldest row currently claimed for sending.
+    /// `None` clears the gauge (nothing is in `sending`).
+    pub fn set_oldest_sending_claim_age_secs(&self, age: Option<i64>) {
+        self.inner
+            .oldest_sending_claim_age_secs
+            .store(age.unwrap_or(NO_SENDING_CLAIM), Ordering::Relaxed);
+    }
+
+    /// Row count last observed for `status`; zero when none exist.
+    pub fn count(&self, status: &str) -> i64 {
+        let guard = lock_or_recover(&self.inner.counts, "webhook delivery status counts");
+        guard.get(status).copied().unwrap_or(0)
+    }
+
+    /// Age of the oldest `sending` claim, or `None` when nothing is claimed.
+    pub fn oldest_sending_claim_age_secs(&self) -> Option<i64> {
+        match self.inner.oldest_sending_claim_age_secs.load(Ordering::Relaxed) {
+            age if age >= 0 => Some(age),
+            _ => None,
+        }
+    }
+}
+
+impl Default for WebhookDeliveryState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Outcome counters for `auth_middleware`, so credential-stuffing or
 /// misconfigured-client traffic is visible in the `/metrics` scrape rather
 /// than only in logs.
@@ -905,6 +982,7 @@ impl Default for TrustlineMetrics {
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     webhook: &WebhookMetrics,
+    delivery_state: &WebhookDeliveryState,
     auth: &AuthMetrics,
     tasks: &crate::TaskHealth,
     horizon: &HorizonMetrics,
@@ -929,6 +1007,35 @@ pub fn render(
         "stellargate_webhook_deliveries_total{{outcome=\"failed\"}} {}\n",
         webhook.failed()
     ));
+
+    // stellargate_webhook_deliveries — gauge vec by delivery status (issue
+    // #1258). Sampled periodically from COUNT(*) … GROUP BY status, so it
+    // reflects rows on disk — including ones stuck in `sending` after a crash
+    // or a blocked target — rather than only events this process observed.
+    out.push_str(
+        "# HELP stellargate_webhook_deliveries Webhook delivery rows currently held, by status.\n",
+    );
+    out.push_str("# TYPE stellargate_webhook_deliveries gauge\n");
+    for status in ["pending", "sending", "failed", "delivered"] {
+        out.push_str(&format!(
+            "stellargate_webhook_deliveries{{status=\"{status}\"}} {}\n",
+            delivery_state.count(status)
+        ));
+    }
+
+    // stellargate_webhook_delivery_sending_age_seconds — gauge (issue #1258).
+    // Age of the oldest claim currently held for sending. Absent while nothing
+    // is in `sending`, rather than reported as zero: zero would read as
+    // "freshly claimed" during an incident.
+    out.push_str(
+        "# HELP stellargate_webhook_delivery_sending_age_seconds Age of the oldest webhook delivery currently claimed for sending.\n",
+    );
+    out.push_str("# TYPE stellargate_webhook_delivery_sending_age_seconds gauge\n");
+    if let Some(age) = delivery_state.oldest_sending_claim_age_secs() {
+        out.push_str(&format!(
+            "stellargate_webhook_delivery_sending_age_seconds {age}\n"
+        ));
+    }
 
     // stellargate_webhook_retries_total — counter
     out.push_str("# HELP stellargate_webhook_retries_total Total webhook retry attempts (excludes the first try).\n");
@@ -1412,6 +1519,7 @@ mod tests {
     ) -> String {
         render(
             webhook,
+            &WebhookDeliveryState::new(),
             auth,
             tasks,
             horizon,
@@ -1959,6 +2067,7 @@ mod tests {
 
         let rendered = render(
             &WebhookMetrics::new(),
+            &WebhookDeliveryState::new(),
             &AuthMetrics::new(),
             &crate::TaskHealth::new(),
             &HorizonMetrics::new(),
@@ -1982,6 +2091,7 @@ mod tests {
 
         let rendered = render(
             &WebhookMetrics::new(),
+            &WebhookDeliveryState::new(),
             &AuthMetrics::new(),
             &crate::TaskHealth::new(),
             &HorizonMetrics::new(),
@@ -2005,6 +2115,7 @@ mod tests {
 
         let rendered = render(
             &WebhookMetrics::new(),
+            &WebhookDeliveryState::new(),
             &AuthMetrics::new(),
             &crate::TaskHealth::new(),
             &HorizonMetrics::new(),

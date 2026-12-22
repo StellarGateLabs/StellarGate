@@ -94,6 +94,7 @@ async fn app() -> axum::Router {
         http_metrics: HttpMetrics::new(),
         payment_metrics: PaymentMetrics::new(),
         task_health: TaskHealth::new(),
+            webhook_delivery_state: WebhookDeliveryState::new(),
     }))
 }
 

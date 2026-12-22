@@ -196,6 +196,7 @@ mod tests {
             payment_metrics: crate::metrics::PaymentMetrics::new(),
             rate_limit_metrics: crate::metrics::RateLimitMetrics::new(),
             task_health: crate::TaskHealth::new(),
+            webhook_delivery_state: crate::metrics::WebhookDeliveryState::new(),
         })
     }
 

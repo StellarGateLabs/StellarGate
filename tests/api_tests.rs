@@ -95,6 +95,7 @@ async fn server_with_config(cfg: Config) -> (TestServer, db::Db) {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     }))
     .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = TestServer::new(router);
@@ -130,6 +131,7 @@ async fn server_with_config_and_trustlines(
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     }))
     .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = TestServer::new(router);

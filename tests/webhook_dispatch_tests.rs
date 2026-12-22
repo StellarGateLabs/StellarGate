@@ -91,6 +91,7 @@ async fn setup_state(cfg: Config) -> AppState {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     }
 }
 
@@ -106,6 +107,7 @@ async fn create_test_payment(state: &AppState, webhook_url: &str) -> db::Payment
             asset: "XLM",
             asset_issuer: None,
             webhook_url: Some(webhook_url),
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )

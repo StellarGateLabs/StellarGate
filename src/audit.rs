@@ -161,6 +161,7 @@ mod tests {
             asset_issuer: None,
             status: "underpaid".into(),
             webhook_url: None,
+            webhook_events: None,
             tx_hash: None,
             paid_amount: None,
             created_at: String::new(),

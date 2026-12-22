@@ -168,6 +168,7 @@ pub(crate) mod tests {
             payment_metrics: crate::metrics::PaymentMetrics::new(),
             rate_limit_metrics: crate::metrics::RateLimitMetrics::new(),
             task_health: crate::TaskHealth::new(),
+            webhook_delivery_state: crate::metrics::WebhookDeliveryState::new(),
         }
     }
 
@@ -198,6 +199,7 @@ pub(crate) mod tests {
                 asset: "XLM",
                 asset_issuer: None,
                 webhook_url: Some(&webhook_url),
+                webhook_events: None,
                 // Already overdue: sweep_once must expire it immediately.
                 ttl_secs: -10,
             },
@@ -285,6 +287,7 @@ pub(crate) mod tests {
                 asset: "XLM",
                 asset_issuer: None,
                 webhook_url: Some(&webhook_url),
+                webhook_events: None,
                 ttl_secs: -10,
             },
         )
@@ -349,6 +352,7 @@ pub(crate) mod tests {
                 asset: "XLM",
                 asset_issuer: None,
                 webhook_url: Some(&webhook_url),
+                webhook_events: None,
                 ttl_secs: -10,
             },
         )
@@ -390,6 +394,7 @@ pub(crate) mod tests {
                 asset: "XLM",
                 asset_issuer: None,
                 webhook_url: None,
+                webhook_events: None,
                 ttl_secs: -10,
             },
         )

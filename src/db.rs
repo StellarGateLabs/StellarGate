@@ -75,6 +75,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             asset_issuer TEXT,
             status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'underpaid', 'expired')),
             webhook_url TEXT,
+            webhook_events TEXT,
             tx_hash TEXT,
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
@@ -113,6 +114,22 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+
+    /* `webhook_events` (issue #1257) is the per-intent subscription list: a
+    JSON array of event names the merchant wants delivered to the intent's
+    `webhook_url`. NULL means "every event", which preserves the behaviour
+    existing receivers were built against; an empty array means "no events",
+    i.e. the URL is kept but nothing is dispatched to it. */
+    let has_webhook_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('payments') WHERE name = 'webhook_events'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_webhook_events == 0 {
+        sqlx::query("ALTER TABLE payments ADD COLUMN webhook_events TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
 
     /* `asset_issuer` completes the asset identity of an intent. Only the code
     used to be stored, so which USDC (say) a historical row referred to lived in
@@ -662,6 +679,7 @@ const PAYMENTS_REBUILD_DDL: &str = "CREATE TABLE payments (
             asset_issuer TEXT,
             status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'underpaid', 'expired')),
             webhook_url TEXT,
+            webhook_events TEXT,
             tx_hash TEXT,
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
@@ -686,7 +704,8 @@ const WEBHOOK_DELIVERIES_REBUILD_DDL: &str = "CREATE TABLE webhook_deliveries (
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             acknowledged_at TEXT,
-            manual_attempts INTEGER NOT NULL DEFAULT 0
+            manual_attempts INTEGER NOT NULL DEFAULT 0,
+            claimed_at TEXT
         )";
 
 const PAYMENTS_INDEXES: [&str; 4] = [
@@ -859,6 +878,12 @@ pub struct Payment {
     pub asset_issuer: Option<String>,
     pub status: String,
     pub webhook_url: Option<String>,
+    /// Per-intent webhook subscription (issue #1257): a JSON array of event
+    /// names (`"payment.completed"`, …) that should be dispatched to
+    /// `webhook_url`. `None` means every event — the behaviour existing
+    /// receivers were built against, so an absent list must keep delivering
+    /// new event types as they are introduced.
+    pub webhook_events: Option<String>,
     pub tx_hash: Option<String>,
     pub paid_amount: Option<String>,
     pub created_at: String,
@@ -887,6 +912,7 @@ fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
         asset_issuer: row.get("asset_issuer"),
         status: row.get("status"),
         webhook_url: row.get("webhook_url"),
+        webhook_events: row.get("webhook_events"),
         tx_hash: row.get("tx_hash"),
         paid_amount: row.get("paid_amount"),
         created_at: normalize_ts(&row.get::<String, _>("created_at")),
@@ -912,6 +938,10 @@ pub struct NewPayment<'a> {
     pub asset_issuer: Option<&'a str>,
     pub asset: &'a str,
     pub webhook_url: Option<&'a str>,
+    /// Serialized JSON array of subscribed webhook event names, or `None` for
+    /// "all events" (issue #1257). The caller has already validated the names
+    /// against [`crate::webhook::EVENT_TYPES`].
+    pub webhook_events: Option<&'a str>,
     /// Seconds from now until the intent expires. The expiry timestamp is
     /// computed by SQLite at insert time as `now + ttl_secs`.
     pub ttl_secs: i64,
@@ -962,22 +992,41 @@ pub async fn create_payment_with_pairs(
     quote: Option<&PaymentQuote>,
     pairs: &[AcceptedPair],
 ) -> Result<Payment> {
-    /* Canonicalize the amount: parse to stroops, then convert back to the
+    /* Canonicalize every amount: parse to stroops, then convert back to the
     canonical string representation. This ensures "10.00", "10.0", and "10"
     all serialize identically, eliminating spurious string-based comparisons
-    across create/get/webhook responses. */
-    let stroops =
+    across create/get/webhook responses. Request input has already been held
+    to the strict format by the API layer (issue #1187); this canonicalization
+    is what makes the echoed amount predictable. */
+    let canonical_amount =
         crate::money::parse_stroops(new.amount).ok_or_else(|| anyhow::anyhow!("Invalid amount"))?;
-    let canonical_amount = crate::money::stroops_to_string(stroops);
+    let canonical_amount = crate::money::stroops_to_string(canonical_amount);
+    let mut canonical_pairs = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let stroops = crate::money::parse_stroops(&pair.amount)
+            .ok_or_else(|| anyhow::anyhow!("Invalid amount"))?;
+        canonical_pairs.push(AcceptedPair {
+            asset: pair.asset.clone(),
+            asset_issuer: pair.asset_issuer.clone(),
+            amount: crate::money::stroops_to_string(stroops),
+        });
+    }
 
     /* Compute the expiry as `now + ttl_secs` in SQLite so it shares the exact
     clock and RFC 3339 format as created_at. */
     let ttl_modifier = format!("{:+} seconds", new.ttl_secs);
+    /* The fiat quote columns are written in the same INSERT as the row itself,
+    inside the transaction below, so an intent either carries its full pricing
+    context or none of it. */
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))
+        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer,
+                               webhook_url, webhook_events, expires_at,
+                               price_currency, price_amount, quote_rate, quoted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?), ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
          RETURNING id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                   webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at",
+                   webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                   price_currency, price_amount, quote_rate, quoted_at",
     )
     .bind(new.id)
     .bind(new.merchant_id)
@@ -987,9 +1036,31 @@ pub async fn create_payment_with_pairs(
     .bind(new.asset)
     .bind(new.asset_issuer)
     .bind(new.webhook_url)
+    .bind(new.webhook_events)
     .bind(&ttl_modifier)
-    .fetch_one(pool)
+    .bind(quote.map(|q| q.currency.as_str()))
+    .bind(quote.map(|q| q.price_amount.as_str()))
+    .bind(quote.map(|q| q.rate.as_str()))
+    .fetch_one(&mut *tx)
     .await?;
+
+    /* Persist every accepted pair in listing order; the first pair is the
+    primary one the row itself carries (issue #1204). */
+    for (position, pair) in canonical_pairs.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO payment_alternatives (payment_id, asset, asset_issuer, amount, position)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(payment_id, asset, asset_issuer) DO UPDATE SET amount = excluded.amount",
+        )
+        .bind(new.id)
+        .bind(&pair.asset)
+        .bind(pair.asset_issuer.as_deref())
+        .bind(&pair.amount)
+        .bind(position as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
 
     Ok(row_to_payment(&row))
 }
@@ -1041,7 +1112,7 @@ pub async fn save_idempotency_key(
 pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments WHERE id = ?",
     )
@@ -1079,7 +1150,7 @@ pub async fn list_payments(
 ) -> Result<(Vec<Payment>, i64)> {
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
@@ -1140,7 +1211,7 @@ pub async fn list_payments_keyset(
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
@@ -1188,7 +1259,7 @@ pub async fn payments_summary(pool: &Db, merchant_id: &str) -> Result<Vec<(Strin
 pub async fn list_pending(pool: &Db) -> Result<Vec<Payment>> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
@@ -1238,7 +1309,7 @@ pub async fn count_open_intents_not_at(pool: &Db, gateway: &str) -> Result<i64> 
 pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> {
     let overdue = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
@@ -1277,7 +1348,7 @@ pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> 
 pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
@@ -1298,7 +1369,7 @@ pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Paymen
 pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
@@ -1714,33 +1785,35 @@ pub async fn claim_webhook_delivery(pool: &Db, id: &str) -> Result<bool> {
     Ok(affected == 1)
 }
 
-/// Claim a delivery row for a *forced* redelivery of an already-delivered row
-/// (issue #1259).
-///
-/// Unlike [`claim_webhook_delivery`] this never touches `status`: a delivered
-/// row must stay `delivered` so the redrive worker keeps ignoring it (issue
-/// #992). Instead it takes a short-lived, compare-and-set lease on
-/// `claimed_at`: the claim only lands when the column is NULL or holds a
-/// stale timestamp older than `grace_secs`, so a crashed holder cannot wedge
-/// the endpoint forever. The winner must release the lease through
-/// [`record_forced_redeliver_outcome`], which clears `claimed_at` on every
-/// outcome; two racing forced redeliveries are thereby serialized and the
-/// loser gets `409 delivery_already_claimed` instead of sending a duplicate
-/// event with a fresh signature.
-pub async fn claim_forced_redelivery(pool: &Db, id: &str) -> Result<bool> {
-    let affected = sqlx::query(
-        "UPDATE webhook_deliveries
-            SET claimed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-          WHERE id = ?
-            AND status = 'delivered'
-            AND (claimed_at IS NULL
-                 OR claimed_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'))",
+/// Row counts per `webhook_deliveries` status, for the
+/// `stellargate_webhook_deliveries{status=…}` gauge (issue #1258). A single
+/// GROUP BY over the status column — indexed by
+/// `idx_webhook_deliveries_status_activity` — so refreshing the gauge stays
+/// cheap even with a large delivery table. Statuses with zero rows are absent
+/// from the result; the caller renders them as zero.
+pub async fn webhook_delivery_status_counts(pool: &Db) -> Result<Vec<(String, i64)>> {
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, COUNT(*) FROM webhook_deliveries GROUP BY status",
     )
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected == 1)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Age, in seconds, of the oldest `webhook_deliveries` row currently claimed
+/// for sending (issue #1258). `None` when nothing is in `sending`, including
+/// the legitimate in-flight window: a claim a few seconds old is an ordinary
+/// send in progress, while a steadily growing value means rows are stuck —
+/// a crash mid-send, or a target blocked after the claim was taken.
+pub async fn oldest_sending_claim_age_secs(pool: &Db) -> Result<Option<i64>> {
+    let age: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(strftime('%s','now') - strftime('%s', MIN(claimed_at)) AS INTEGER)
+         FROM webhook_deliveries
+         WHERE status = 'sending' AND claimed_at IS NOT NULL",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(age)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2713,6 +2786,7 @@ mod tests {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs,
         }
     }

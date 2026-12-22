@@ -176,48 +176,52 @@ where
     }
 }
 
-/// One entry of the `accept` array: an `(asset, amount)` pair the intent also
-/// takes (issue #1204).
+/// Body of `POST /v1/payments`.
+///
+/// Exactly one of three shapes is accepted:
+/// - `amount` (optionally with `asset`) — an asset-amount intent;
+/// - `price` — a fiat amount converted into the asset at the configured rate;
+/// - `accept` — a multi-asset intent listing every `(asset, amount)` pair it
+///   will settle for (issue #1204).
+///
+/// `webhook_url` and `webhook_events` (issue #1257) configure delivery for the
+/// intent; an absent `webhook_events` subscribes the URL to every event, so
+/// existing integrations keep receiving new event types as before.
+#[derive(Deserialize)]
+pub struct CreatePaymentRequest {
+    pub amount: Option<String>,
+    pub asset: Option<String>,
+    /// Fiat price to convert into an asset amount at the configured rate.
+    pub price: Option<PriceRequest>,
+    /// Multi-asset form (issue #1204): every acceptable `(asset, amount)`.
+    pub accept: Option<Vec<AcceptEntry>>,
+    pub webhook_url: Option<String>,
+    /// Event names the intent's `webhook_url` should receive (issue #1257).
+    /// `None` means all events; an empty array means none.
+    pub webhook_events: Option<Vec<String>>,
+}
+
+/// Fiat price block: a 3-letter ISO 4217 currency and a positive amount.
+#[derive(Deserialize)]
+pub struct PriceRequest {
+    pub currency: String,
+    pub amount: String,
+}
+
+/// One entry of the multi-asset `accept` form (issue #1204).
 #[derive(Deserialize)]
 pub struct AcceptEntry {
     pub asset: String,
     pub amount: String,
 }
 
-/// A fiat `price` the intent's amount is derived from at the configured rate.
-#[derive(Deserialize)]
-pub struct PriceRequest {
-    pub amount: String,
-    pub currency: String,
-}
-
-#[derive(Deserialize)]
-pub struct CreatePaymentRequest {
-    /// Only used without `accept`/`price`: the amount of the single asset.
-    pub amount: Option<String>,
-    pub asset: Option<String>,
-    pub accept: Option<Vec<AcceptEntry>>,
-    pub price: Option<PriceRequest>,
-    pub webhook_url: Option<String>,
-}
-
-/// Resolve a single requested asset code against the allow-list, preserving the
-/// issuer so the pair is a complete asset identity (issue #223). When the
-/// client omits `asset`, default to the first configured accepted asset rather
-/// than a hard-coded XLM: a USDC-only gateway must not reject a request the
-/// client never made in XLM (issue #1186).
+/// Resolve a requested asset code against the allow-list, or answer `400`
+/// naming the supported codes — the error path of
+/// [`resolve_accepted_asset`], kept beside it so the two cannot drift.
 fn resolve_asset<'a>(
     accepted: &'a [AcceptedAsset],
     requested: &str,
 ) -> Result<&'a AcceptedAsset, AppError> {
-    let requested = if requested.is_empty() {
-        accepted
-            .first()
-            .map(|a| a.code.as_str())
-            .unwrap_or_default()
-    } else {
-        requested
-    };
     resolve_accepted_asset(accepted, requested).ok_or_else(|| {
         let codes = accepted
             .iter()
@@ -231,9 +235,9 @@ fn resolve_asset<'a>(
     })
 }
 
-/// Validate an `accept` array and turn it into the intent's accepted pairs.
-/// Codes are upper-cased to match the allow-list, duplicates are rejected, and
-/// each amount must be a positive number with at most 7 decimal places.
+/// Validate and canonicalize the multi-asset `accept` list (issue #1204):
+/// each asset must be configured, each amount must be in the strict request
+/// format (issue #1187), and no asset may appear twice.
 fn resolve_accepted_pairs(
     accepted: &[AcceptedAsset],
     entries: &[AcceptEntry],
@@ -242,7 +246,7 @@ fn resolve_accepted_pairs(
     for entry in entries {
         let asset = entry.asset.to_uppercase();
         let allowed = resolve_asset(accepted, &asset)?;
-        if !money::is_valid_amount(&entry.amount) {
+        if !money::is_valid_request_amount(&entry.amount) {
             return Err(AppError::bad_request(
                 "invalid_amount",
                 "accept[].amount must be a positive number with at most 7 decimal places",
@@ -277,7 +281,7 @@ fn quote_price(
             "price.currency must be a 3-letter ISO 4217 code, e.g. USD",
         ));
     }
-    if !money::is_valid_amount(&price.amount) {
+    if !money::is_valid_request_amount(&price.amount) {
         return Err(AppError::bad_request(
             "invalid_amount",
             "price.amount must be a positive number with at most 7 decimal places",
@@ -303,9 +307,43 @@ fn quote_price(
     Ok((money::stroops_to_string(stroops), quote))
 }
 
+/// Canonicalize a caller-supplied `webhook_events` list (issue #1257) into the
+/// JSON array stored on the intent: names are matched against
+/// [`crate::webhook::EVENT_TYPES`] and de-duplicated, so a stored list only
+/// ever holds real event names and no empty duplicates. `None` stays `None`
+/// (all events) so compatibility is opt-out per intent rather than opt-in.
+fn canonicalize_webhook_events(
+    list: Option<&[String]>,
+) -> Result<Option<String>, AppError> {
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let mut canonical: Vec<String> = Vec::new();
+    for raw in list {
+        let name = raw.trim();
+        let Some(known) = crate::webhook::EVENT_TYPES.iter().find(|e| *e == name) else {
+            return Err(AppError::bad_request(
+                "invalid_webhook_events",
+                format!(
+                    "unknown webhook event '{name}'; valid: {}",
+                    crate::webhook::EVENT_TYPES.join(", ")
+                ),
+            ));
+        };
+        if !canonical.iter().any(|e| e == known) {
+            canonical.push((*known).to_string());
+        }
+    }
+    serde_json::to_string(&canonical)
+        .map(Some)
+        .map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", format!("serializing webhook_events failed: {e}")))
+}
+
 /// The JSON view of an intent returned by create. A multi-asset intent (issue
 /// #1204) also lists every `(asset, amount)` pair it accepts; `asset` and
 /// `amount` then describe the primary pair until a payment settles the intent.
+/// A stored `webhook_events` subscription (#1257) is echoed back so a client
+/// can confirm what it asked for.
 async fn created_json(
     pool: &db::Db,
     payment: &db::Payment,
@@ -324,26 +362,7 @@ async fn created_json(
     Ok(view)
 }
 
-/// Response header set on idempotent replays (issue #1252): the Stripe /
-/// IETF-draft convention that lets a client or proxy tell a replayed create
-/// from a fresh one without diffing status codes.
-const IDEMPOTENT_REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
-
-/// Serialize a create response, tagging replays with
-/// `Idempotent-Replayed: true`.
-fn create_response(status: StatusCode, replayed: bool, view: Value) -> Response {
-    if replayed {
-        (
-            [(IDEMPOTENT_REPLAYED, HeaderValue::from_static("true"))],
-            status,
-            Json(view),
-        )
-            .into_response()
-    } else {
-        (status, Json(view)).into_response()
-    }
-}
-
+/// `POST /v1/payments` — create an intent.
 pub async fn create(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
@@ -368,11 +387,38 @@ pub async fn create(
             (resolve_accepted_pairs(&state.config.accepted_assets, entries)?, None)
         }
         None => {
-            let asset = body.asset.clone().unwrap_or_default().to_uppercase();
+            /* When the client omits `asset`, default to the first configured
+            accepted asset rather than a hard-coded XLM: a USDC-only gateway
+            must not reject a request the client never made in XLM
+            (issue #1186). */
+            let requested = body
+                .asset
+                .clone()
+                .or_else(|| {
+                    state
+                        .config
+                        .accepted_assets
+                        .first()
+                        .map(|a| a.code.clone())
+                })
+                .unwrap_or_default();
+            /* Only an explicitly supplied code is upper-cased: an allow-list
+            entry whose stored code mixes case (yUSDC) must be matched exactly,
+            and the default is already the configured code verbatim. */
+            let asset = if body.asset.is_some() {
+                requested.to_uppercase()
+            } else {
+                requested
+            };
             let accepted_asset = resolve_asset(&state.config.accepted_assets, &asset)?;
             let (amount, quote) = match (&body.amount, &body.price) {
+                /* Strict request-side amount format (issue #1187): loose forms
+                the lenient Horizon parser still accepts — "5.", ".5", "0005",
+                surrounding whitespace — are rejected here so the contract
+                matches the documented decimal-string shape and the echoed
+                amount equals what the client sent. */
                 (Some(amount), None) => {
-                    if !money::is_valid_amount(amount) {
+                    if !money::is_valid_request_amount(amount) {
                         return Err(AppError::bad_request(
                             "invalid_amount",
                             "amount must be a positive number with at most 7 decimal places",
@@ -400,6 +446,7 @@ pub async fn create(
             (vec![pair], quote)
         }
     };
+    let webhook_events = canonicalize_webhook_events(body.webhook_events.as_deref())?;
     if let Some(url) = &body.webhook_url {
         if url.len() > 2048 {
             return Err(AppError::bad_request(
@@ -524,6 +571,7 @@ pub async fn create(
             asset: &primary.asset,
             asset_issuer: primary.asset_issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
+            webhook_events: webhook_events.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
         },
         quote.as_ref(),
@@ -568,7 +616,6 @@ pub async fn create(
     let view = created_json(&state.pool, &payment, &state.config.network).await?;
     Ok(create_response(StatusCode::CREATED, false, view))
 }
-
 /// Find the configured asset a client's `requested` code refers to.
 ///
 /// Stellar asset codes are case-sensitive (`yUSDC` and `YUSDC` are different
@@ -590,6 +637,56 @@ fn resolve_accepted_asset<'a>(
     }
 }
 
+/// Strong entity tag for one payment's current representation (issue #1199),
+/// derived from exactly the columns a poller needs to see change: `status`
+/// and `updated_at`. Any state transition rewrites both, so a matching
+/// `If-None-Match` guarantees the client already holds this representation.
+/// Quoted and opaque: it is never parsed back, only compared as a string.
+fn payment_etag(payment: &db::Payment) -> String {
+    format!("\"p-{}-{}\"", payment.status, payment.updated_at)
+}
+
+/// Whether an `If-None-Match` header value matches `etag`. Handles the
+/// comma-separated list form and the `*` wildcard, per RFC 9110 §13.1.2.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate == etag)
+}
+
+/// A `200` JSON body carrying the caching validators checkout pollers need
+/// (issue #1199): the `ETag` to revalidate with, and
+/// `Cache-Control: no-cache` — not `no-store` — so the response may be stored
+/// but must be revalidated on every reuse.
+fn caching_json(etag: &str, body: Value) -> Response {
+    let mut response = Json(body).into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(etag) {
+        headers.insert(axum::http::header::ETAG, value);
+    }
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
+/// `304 Not Modified` with the same validators, so the poller revalidates on
+/// its next request instead of receiving an identical body every few seconds.
+fn not_modified(etag: &str) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(etag) {
+        headers.insert(axum::http::header::ETAG, value);
+    }
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    response
+}
+
 /// `GET /payments/:id` — status for one payment.
 ///
 /// This route stays reachable without a merchant key so a checkout page can
@@ -607,18 +704,35 @@ fn resolve_accepted_asset<'a>(
 /// `tx_hash`. Payment ids travel through logs, referrers and browser history,
 /// so anything on this response should be treated as effectively public: it
 /// previously leaked which merchant an id belonged to and how much it was for.
+///
+/// Polling is cheap for both sides (issue #1199): every response carries an
+/// `ETag` derived from `status` and `updated_at`, and a matching
+/// `If-None-Match` is answered with `304 Not Modified` and no body. The
+/// validators only move when the row does, so a checkout page polling every
+/// few seconds pays a row read and an empty response until the payer actually
+/// pays. `Cache-Control: no-cache` (not `no-store`) lets clients and
+/// intermediaries store the representation and revalidate it.
 pub async fn get_by_id(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<GetPaymentQuery>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Response, AppError> {
     let wait = Duration::from_secs(q.wait.unwrap_or(0).min(MAX_WAIT_SECS));
     let payment = wait_for_settlement(&state, &id, wait).await?;
 
+    let etag = payment_etag(&payment);
+    if let Some(if_none_match) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && etag_matches(if_none_match, &etag)
+    {
+        return Ok(not_modified(&etag));
+    }
+
     let Some(key) = bearer_token(&headers) else {
-        return Ok(Json(public_view(&payment)));
+        return Ok(caching_json(&etag, public_view(&payment)));
     };
 
     let source_ip =
@@ -633,7 +747,7 @@ pub async fn get_by_id(
         Some(merchant_id) if merchant_id == payment.merchant_id => {
             tracing::debug!(%source_ip, %merchant_id, "auth succeeded");
             state.auth_metrics.record_success();
-            Ok(Json(to_json(&payment)))
+            Ok(caching_json(&etag, to_json(&payment)))
         }
         Some(_) => {
             tracing::warn!(
@@ -741,8 +855,8 @@ pub struct ListQuery {
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub webhook_status: Option<String>,
-    /// `desc` (default) or `asc`; anything else is rejected so a typo does not
-    /// silently flip pagination direction.
+    /// Sort direction over `created_at`: `desc` (newest first) is the default,
+    /// `asc` walks forward from a checkpoint for export-style consumers.
     pub order: Option<String>,
 }
 
@@ -1014,6 +1128,100 @@ fn to_json_with_network(p: &db::Payment, network: &str) -> Value {
 #[allow(dead_code)]
 fn to_json(p: &db::Payment) -> Value {
     to_json_with_network(p, "testnet")
+}
+
+/// Serialize a payment as the API exposes it. `network` names the Stellar
+/// network the intent is priced on (`"testnet"` / `"public"`), so a client
+/// can build its own payment link or memo check without a second round trip.
+///
+/// Amounts are canonicalized the same way dispatch does, so create/get/list
+/// all echo the same minimal decimal string for one value. A stored
+/// `webhook_events` subscription (#1257) is echoed as a JSON array parsed
+/// back into a list — absent means "all events" and is rendered as `null`.
+fn to_json_with_network(p: &db::Payment, network: &str) -> Value {
+    let canonical_amount = money::parse_stroops(&p.amount)
+        .map(money::stroops_to_string)
+        .unwrap_or_else(|| p.amount.clone());
+    json!({
+        "id": p.id,
+        "merchant_id": p.merchant_id,
+        "destination_address": p.destination_address,
+        "memo": p.memo,
+        "amount": canonical_amount,
+        "asset": p.asset,
+        "asset_issuer": p.asset_issuer,
+        "status": p.status,
+        "webhook_url": p.webhook_url,
+        "webhook_events": p.webhook_events.as_deref().and_then(|raw| {
+            serde_json::from_str::<Vec<String>>(raw).ok().map(Value::from)
+        }),
+        "tx_hash": p.tx_hash,
+        "paid_amount": p.paid_amount,
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+        "expires_at": p.expires_at,
+        "price_currency": p.price_currency,
+        "price_amount": p.price_amount,
+        "quote_rate": p.quote_rate,
+        "quoted_at": p.quoted_at,
+        "network": network,
+        "payment_uri": build_sep7_uri(p, network),
+    })
+}
+
+/// Percent-encode a SEP-7 URI component: unreserved characters pass through,
+/// everything else becomes `%XX` with upper-case hex, per the URI spec's
+/// pct-encoding rule.
+fn sep7_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Build the SEP-7 `web+stellar:pay?...` link a payer can open from a wallet
+/// (issue #1012). The amount is the canonical stroop-exact string, never a
+/// float, so a link never asks the wallet for `10.0` when the intent is `10`.
+/// `asset_code`/`asset_issuer` are included only for issued assets; the
+/// native asset is implied. The network passphrase is appended on testnet so
+/// wallets can tell a test payment from a real one, and omitted on the public
+/// network where it adds only length.
+fn build_sep7_uri(p: &db::Payment, network: &str) -> String {
+    let amount = money::parse_stroops(&p.amount)
+        .map(money::stroops_to_string)
+        .unwrap_or_else(|| p.amount.clone());
+    let mut uri = format!(
+        "web+stellar:pay?destination={}&amount={}",
+        sep7_encode(&p.destination_address),
+        sep7_encode(&amount)
+    );
+    if let Some(issuer) = &p.asset_issuer {
+        uri.push_str(&format!(
+            "&asset_code={}&asset_issuer={}",
+            sep7_encode(&p.asset),
+            sep7_encode(issuer)
+        ));
+    }
+    uri.push_str(&format!(
+        "&memo={}&memo_type=MEMO_TEXT",
+        sep7_encode(&p.memo)
+    ));
+    if network != "public" {
+        let passphrase = if network == "testnet" {
+            "Test SDF Network; September 2015"
+        } else {
+            "Public Global Stellar Network ; September 2015"
+        };
+        uri.push_str(&format!("&network_passphrase={}", sep7_encode(passphrase)));
+    }
+    uri
 }
 
 /// Fill in `webhook_status` on each serialized payment from its latest
@@ -1328,6 +1536,7 @@ mod tests {
             asset_issuer: asset_issuer.map(str::to_string),
             status: "pending".into(),
             webhook_url: None,
+            webhook_events: None,
             tx_hash: None,
             paid_amount: None,
             created_at: "2024-01-01T00:00:00Z".into(),

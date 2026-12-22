@@ -128,6 +128,7 @@ fn make_state(pool: db::Db, _webhook_url: Option<String>) -> Arc<AppState> {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 
@@ -385,6 +386,7 @@ async fn single_op_tx_still_works() {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: Some(&webhook_url),
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )
