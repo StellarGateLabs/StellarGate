@@ -128,6 +128,7 @@ pub(crate) mod tests {
             payment_ttl_secs: 3600,
             fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 1000,
+            webhook_emit_payment_created: false,
             db_pool_max_connections: 5,
             max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
@@ -165,6 +166,7 @@ pub(crate) mod tests {
             trustline_metrics: crate::metrics::TrustlineMetrics::new(),
             http_metrics: crate::metrics::HttpMetrics::new(),
             payment_metrics: crate::metrics::PaymentMetrics::new(),
+            rate_limit_metrics: crate::metrics::RateLimitMetrics::new(),
             task_health: crate::TaskHealth::new(),
             webhook_delivery_state: crate::metrics::WebhookDeliveryState::new(),
         }

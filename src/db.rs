@@ -1725,6 +1725,7 @@ pub async fn record_forced_redeliver_outcome(
             "UPDATE webhook_deliveries
                 SET status = 'delivered',
                     manual_attempts = manual_attempts + 1,
+                    claimed_at = NULL,
                     last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now')
               WHERE id = ?",
         )
@@ -1734,10 +1735,13 @@ pub async fn record_forced_redeliver_outcome(
     } else {
         // Failed forced redelivery: bump manual_attempts only, never touch
         // status/attempts, so a delivered row cannot become eligible for the
-        // redrive worker.
+        // redrive worker. The forced-redelivery lease on `claimed_at` is
+        // released either way (issue #1259), so a later forced retry is not
+        // locked out by this one.
         sqlx::query(
             "UPDATE webhook_deliveries
                 SET manual_attempts = manual_attempts + 1,
+                    claimed_at = NULL,
                     last_attempt = strftime('%Y-%m-%dT%H:%M:%SZ','now')
               WHERE id = ?",
         )
@@ -3145,6 +3149,61 @@ mod tests {
                 .expect("list_redrivable_deliveries should succeed with a zero grace window")
                 .len(),
             1
+        );
+    }
+
+    /// Issue #1259: two forced redeliveries racing on a delivered row must be
+    /// serialized. The status-preserving `claimed_at` compare-and-set is what
+    /// the loser's request resolves against, so asserting its single-winner
+    /// behaviour here is the DB-level half of the concurrency guarantee.
+    #[tokio::test]
+    async fn forced_redelivery_claim_serializes_concurrent_sends() {
+        let pool = memory_db().await;
+        create_payment(&pool, new_payment("p1", "MEMOFORCE", 3600))
+            .await
+            .expect("create_payment should succeed");
+        save_webhook_delivery(&pool, "dup", "p1", "http://x", "{}", "payment.completed")
+            .await
+            .expect("save_webhook_delivery should succeed");
+        update_webhook_delivery(&pool, "dup", "delivered", 1)
+            .await
+            .expect("marking the delivery delivered should succeed");
+
+        // Winner of the race: the claim lands.
+        assert!(
+            claim_forced_redelivery(&pool, "dup")
+                .await
+                .expect("first forced claim should succeed"),
+            "the first concurrent forced redelivery must win the claim"
+        );
+        // Loser of the race: the identical compare-and-set that the second
+        // concurrent request executes finds claimed_at already set (and
+        // fresh), so it is refused — the caller maps that to
+        // 409 delivery_already_claimed.
+        assert!(
+            !claim_forced_redelivery(&pool, "dup")
+                .await
+                .expect("second forced claim should succeed"),
+            "the second concurrent forced redelivery must lose the claim"
+        );
+
+        // The claim must not have changed the row's status (issue #992).
+        let delivery = get_webhook_delivery(&pool, "dup")
+            .await
+            .expect("delivery lookup should succeed")
+            .expect("delivery row should exist");
+        assert_eq!(delivery.status, "delivered");
+
+        // The outcome write releases the lease, so a later forced retry is
+        // not locked out by a crashed or completed predecessor.
+        record_forced_redeliver_outcome(&pool, "dup", false)
+            .await
+            .expect("recording the forced outcome should succeed");
+        assert!(
+            claim_forced_redelivery(&pool, "dup")
+                .await
+                .expect("post-outcome forced claim should succeed"),
+            "releasing the claimed_at lease must re-enable a forced redelivery"
         );
     }
 

@@ -736,10 +736,15 @@ paths:
           description: >-
             Idempotent replay — a prior request carrying the same
             `Idempotency-Key` (for this merchant) already created this intent,
-            so the original is returned rather than a duplicate.
+            so the original is returned rather than a duplicate. Marked with the
+            `Idempotent-Replayed: true` response header (issue #1252) so
+            clients and proxies can distinguish a replay from a fresh create
+            without comparing status codes.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -1250,7 +1255,12 @@ paths:
 
         A delivery already marked `delivered` is refused with `409 already_delivered`
         unless `?force=true` is passed — accidental double-clicks on the dashboard
-        button must not silently send a duplicate event (issue #236).
+        button must not silently send a duplicate event (issue #236). Forced
+        redeliveries are serialized too (issue #1259): a concurrent forced
+        redelivery already in flight is refused with
+        `409 delivery_already_claimed`, so two racing `?force=true` requests
+        cannot both send the event with fresh signatures that pass receiver
+        replay checks.
       security:
         - bearerAuth: []
       parameters:
@@ -1627,6 +1637,15 @@ components:
       description: >-
         Present on responses from the deprecated unprefixed mount (RFC 8594).
         Always the literal string `true`.
+      schema:
+        type: string
+        enum: ["true"]
+    IdempotentReplayed:
+      description: >-
+        Present, and always the literal string `true`, only on an idempotent
+        replay of a create (issue #1252) — the Stripe / IETF idempotency-key
+        draft convention, so clients and proxies can tell a replay from a fresh
+        create without comparing status codes. Absent on fresh creates.
       schema:
         type: string
         enum: ["true"]

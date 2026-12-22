@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
         trustline_metrics: TrustlineMetrics::new(),
         http_metrics: HttpMetrics::new(),
         payment_metrics: PaymentMetrics::new(),
+        rate_limit_metrics: RateLimitMetrics::new(),
         task_health: TaskHealth::new(),
             webhook_delivery_state: WebhookDeliveryState::new(),
         config: cfg,
