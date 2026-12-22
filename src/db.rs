@@ -62,6 +62,9 @@ fn normalize_ts(raw: &str) -> String {
     s.to_string()
 }
 
+/// Creates and upgrades the schema. Databases created before the status CHECK
+/// constraints existed also need [`enforce_status_checks`], which `main` runs
+/// right after this function.
 pub async fn migrate(pool: &Db) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -1692,9 +1695,9 @@ pub async fn acknowledge_webhook_delivery(pool: &Db, payment_id: &str, delivery_
 /// won the race (or the row is already delivered/sending).
 ///
 /// A claimed row must be released by calling `update_webhook_delivery` with
-/// the final outcome. Stale `sending` rows — left behind by a crash —
-/// are expired back to `pending` by callers that also check
-/// `claimed_at` against a grace window before considering them stuck.
+/// the final outcome. Stale `sending` rows — left behind by a crash — are
+/// reset to `failed` by `list_redrivable_deliveries` once `claimed_at` is
+/// older than the redrive grace window, so the redrive worker picks them up.
 pub async fn claim_webhook_delivery(pool: &Db, id: &str) -> Result<bool> {
     let affected = sqlx::query(
         "UPDATE webhook_deliveries
@@ -3043,6 +3046,35 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn list_redrivable_deliveries_recovers_stale_sending_rows() {
+        // Simulates a crash between the claim and the final outcome write.
+        let pool = memory_db().await;
+        create_payment(&pool, new_payment("p1", "MEMOR4", 3600))
+            .await
+            .expect("create_payment should succeed");
+        save_webhook_delivery(&pool, "stuck", "p1", "http://x", "{}", "payment.completed")
+            .await
+            .expect("save_webhook_delivery should succeed");
+        assert!(claim_webhook_delivery(&pool, "stuck").await.expect("claim should succeed"));
+
+        // Inside the grace window the claim is still considered live.
+        assert!(
+            list_redrivable_deliveries(&pool, 8, 3600, 0, 0)
+                .await
+                .expect("list should succeed inside the grace window")
+                .is_empty()
+        );
+        // Past the grace window the stale claim is released and redriven.
+        let rows = list_redrivable_deliveries(&pool, 8, 0, 0, 0)
+            .await
+            .expect("list should succeed past the grace window");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "stuck");
+        assert_eq!(rows[0].status, "failed");
+        assert!(rows[0].claimed_at.is_none());
     }
 
     #[tokio::test]
