@@ -1,0 +1,38 @@
+meta {
+  name: Create merchant
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{base_url}}/v1/merchants
+  body: json
+  auth: none
+}
+
+headers {
+  X-Admin-Secret: {{admin_secret}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "name": "Acme Corp",
+    "webhook_url": "https://your-app.example.com/webhook"
+  }
+}
+
+script:post-response {
+  if (res.getStatus() === 201) {
+    bru.setVar("merchant_id", res.getBody().id);
+  }
+}
+
+tests {
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("has id", function() {
+    expect(res.getBody()).to.have.property("id");
+  });
+}

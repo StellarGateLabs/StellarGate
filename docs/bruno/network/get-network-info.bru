@@ -1,0 +1,21 @@
+meta {
+  name: Get network info
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/v1/network
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

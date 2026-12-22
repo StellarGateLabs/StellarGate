@@ -1,0 +1,21 @@
+meta {
+  name: Revoke API key
+  type: http
+  seq: 4
+}
+
+delete {
+  url: {{base_url}}/v1/merchants/{{merchant_id}}/keys/{{key_id}}
+  body: none
+  auth: none
+}
+
+headers {
+  X-Admin-Secret: {{admin_secret}}
+}
+
+tests {
+  test("status 204", function() {
+    expect(res.getStatus()).to.equal(204);
+  });
+}
