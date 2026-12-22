@@ -1,0 +1,48 @@
+meta {
+  name: Create payment intent
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{base_url}}/v1/payments
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+  Content-Type: application/json
+  Idempotency-Key: {{idempotency_key}}
+}
+
+body:json {
+  {
+    "amount": "10.00",
+    "asset": "native",
+    "memo": "order-1234",
+    "webhook_url": "https://your-app.example.com/webhook",
+    "expires_in_seconds": 900
+  }
+}
+
+script:post-response {
+  if (res.getStatus() === 201) {
+    bru.setVar("payment_id", res.getBody().id);
+  }
+}
+
+tests {
+  test("status 201", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+  test("has destination_address", function() {
+    expect(res.getBody()).to.have.property("destination_address");
+  });
+  test("has memo", function() {
+    expect(res.getBody()).to.have.property("memo");
+  });
+  test("status is pending", function() {
+    expect(res.getBody().status).to.equal("pending");
+  });
+}

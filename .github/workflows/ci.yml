@@ -77,6 +77,30 @@ jobs:
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - run: cargo +${{ matrix.toolchain == 'stable' && 'stable' || '1.94' }} test --all-features --workspace
 
+  # Verify the TypeScript client generates and builds cleanly from openapi.yaml.
+  # Type generation runs here on every PR; publishing happens in release.yml.
+  typescript-client:
+    name: typescript client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Generate types from openapi.yaml
+        run: npm run generate
+        working-directory: client
+
+      - name: Build client package
+        run: npm run build
+        working-directory: client
+
   # Spec-shape lint. This job was merged under the `coverage` key, which the
   # llvm-cov job below already owns; two `coverage:` keys in one `jobs:` map
   # made Actions reject the whole file, so no CI job ran at all.

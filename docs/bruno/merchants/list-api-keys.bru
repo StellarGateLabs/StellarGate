@@ -1,0 +1,21 @@
+meta {
+  name: List API keys
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{base_url}}/v1/merchants/{{merchant_id}}/keys
+  body: none
+  auth: none
+}
+
+headers {
+  X-Admin-Secret: {{admin_secret}}
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

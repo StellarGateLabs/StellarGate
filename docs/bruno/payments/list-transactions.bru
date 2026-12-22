@@ -1,0 +1,21 @@
+meta {
+  name: List transactions for payment
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{base_url}}/v1/payments/{{payment_id}}/transactions
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
