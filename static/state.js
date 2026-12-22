@@ -306,6 +306,35 @@ export function createStore(seed) {
     return update({ revealedKey: material === undefined ? null : material });
   }
 
+  /**
+   * Replace the key list for the current merchant. Only the non-secret fields
+   * the list endpoint returns (id, prefix, timestamps) are ever stored.
+   *
+   * @param {MerchantKey[]} keys
+   */
+  function setMerchantKeys(keys) {
+    return update({ merchantKeys: keys || [] });
+  }
+
+  /**
+   * Whether `typed` confirms revoking key `id`: it must equal the key's prefix
+   * exactly (no trimming, case-sensitive) and the key must not be revoked yet.
+   *
+   * @param {string} id
+   * @param {string} typed
+   */
+  function canRevokeKey(id, typed) {
+    var key = (state.merchantKeys || []).find(function (k) {
+      return k && k.id === id;
+    });
+    return !!key && !key.revoked_at && typeof typed === "string" && typed === key.prefix;
+  }
+
+  /** True while more pages remain, i.e. the client-side sort covers only loaded rows. */
+  function sortIsPartial() {
+    return state.cursor !== null && state.cursor !== undefined;
+  }
+
   /** Drop the revealed key from state so it is not held in memory. */
   function clearRevealedKey() {
     return update({ revealedKey: null });
@@ -383,6 +412,9 @@ export function createStore(seed) {
     visiblePayments: visiblePayments,
     sortedPayments: sortedPayments,
     toggleSort: toggleSort,
+    sortIsPartial: sortIsPartial,
+    setMerchantKeys: setMerchantKeys,
+    canRevokeKey: canRevokeKey,
     revealKey: revealKey,
     clearRevealedKey: clearRevealedKey,
     clampActiveRow: clampActiveRow,
