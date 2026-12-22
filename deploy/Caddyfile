@@ -10,8 +10,10 @@
 
 {$DOMAIN} {
 	encode zstd gzip
+	# Matches the app's MAX_BODY_BYTES (256 KiB) so oversized bodies are
+	# rejected at the edge before they reach the app container.
 	request_body {
-		max_size 1MB
+		max_size 256KB
 	}
 
 	# Caddy defaults to TLS 1.2+ already; pinned explicitly so a future Caddy
