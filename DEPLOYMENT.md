@@ -58,6 +58,7 @@ release image; see [MIGRATIONS.md](MIGRATIONS.md).
 ## Operating
 
 - **Metrics:** scrape `GET /metrics` with `Authorization: Bearer <METRICS_TOKEN>` from a trusted network (blocked at the Caddy edge by default).
+- **Edge limits:** `deploy/Caddyfile` caps request bodies at 256KB (the app's `MAX_BODY_BYTES`). It has no request rate limiting: for edge rate limiting, build Caddy with the optional third-party `rate_limit` module, or add an upstream firewall / load-balancer rule. The app still enforces its own per-IP buckets.
 - **Logs:** container stdout; set `RUST_LOG` in `stellargate.env`. Structured JSON via `LOG_FORMAT=json` when supported by your release.
 
 ## Environment
