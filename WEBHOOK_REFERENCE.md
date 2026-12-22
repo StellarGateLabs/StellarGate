@@ -208,6 +208,13 @@ Fired when an on-chain payment arrives for an intent that is **already terminal*
 > the `id` field, never on `(payment_id, event)` — see
 > [Event identity and deduplication](#event-identity-and-deduplication).
 
+### `payment.unknown`
+
+A fallback, not a normal event. A legacy delivery row written before events were stored (no `event_type`) whose payload can no longer be parsed is redelivered with `X-StellarGate-Event: payment.unknown` and `"event": "payment.unknown"`. The gateway deliberately does not guess a real event name, because acting on a wrongly guessed `payment.completed` could fulfil an order.
+
+- **Receiver behaviour:** treat it as an opaque signal. Do not act on the event name; look the payment up with `GET /v1/payments/:id` and act on its current status. If you use a strict event allowlist, add `payment.unknown` to it and route it to that lookup.
+- It can only occur for old rows redelivered after an upgrade; new deliveries always carry a real event name.
+
 ## Webhook Headers
 
 Every webhook request includes four headers:
