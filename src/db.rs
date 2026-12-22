@@ -2429,11 +2429,14 @@ pub async fn get_api_key_info(pool: &Db, merchant_id: &str, key_id: &str) -> Res
 /// update, so touching it unconditionally would put a write in the path of
 /// every read. Minute granularity is plenty to spot a key that has gone quiet
 /// or one that is being used when it should not be.
-pub async fn authenticate_key(pool: &Db, raw_key: &str) -> Result<Option<(String, KeyScope)>> {
+pub async fn authenticate_key(
+    pool: &Db,
+    raw_key: &str,
+) -> Result<Option<(String, String, KeyScope)>> {
     let hash = hash_api_key(raw_key);
 
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, merchant_id FROM api_keys
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, merchant_id, scope FROM api_keys
           WHERE key_hash = ?
             AND revoked_at IS NULL
             AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
@@ -2467,7 +2470,7 @@ pub async fn authenticate_key(pool: &Db, raw_key: &str) -> Result<Option<(String
         tracing::warn!(key_id = %key_id, error = %e, "failed to update last_used_at; ignoring");
     }
 
-    Ok(Some((merchant_id, scope)))
+    Ok(Some((merchant_id, key_id, scope)))
 }
 
 /// Every key issued to a merchant, newest first, including revoked ones so the

@@ -1,4 +1,4 @@
-use crate::{AppState, api::AuthenticatedMerchant, config::AcceptedAsset, db, money};
+use crate::{AppState, api::{AuthenticatedMerchant, AuthenticatedKeyId}, config::AcceptedAsset, db, money};
 use axum::{
     Json,
     extract::{
@@ -366,6 +366,7 @@ async fn created_json(
 pub async fn create(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    Extension(AuthenticatedKeyId(key_id)): Extension<super::AuthenticatedKeyId>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<CreatePaymentRequest>,
@@ -591,6 +592,7 @@ pub async fn create(
         action = "payment.create",
         actor = "merchant",
         %merchant_id,
+        %key_id,
         outcome = "created",
         payment_id = %payment.id,
         amount = %payment.amount,
