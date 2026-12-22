@@ -10,7 +10,7 @@ test('issue_765 renders invoice from payment fields only, with safe text and a Q
  const $=id=>{if(!elements.has(id))elements.set(id,node());return elements.get(id);};
  const el=(tag,cls,text)=>Object.assign(node(),{textContent:text});
  const render=source.slice(source.indexOf('  function renderInvoice('),source.indexOf('  /** Move focus to the first focusable'));
- const context={$,el,clear:n=>n.children=[],fmtTime,formatAmount,buildSep7Uri,QRCode:{toSvg:uri=>'<svg>'+encodeURIComponent(uri)+'</svg>'}};
+ const context={gatewayNetwork:'public',setTrustedSvg:(n,m)=>{n.innerHTML=m;},$,el,clear:n=>n.children=[],fmtTime,formatAmount,buildSep7Uri,QRCode:{toSvg:uri=>'<svg>'+encodeURIComponent(uri)+'</svg>'}};
  vm.createContext(context);vm.runInContext(render+'; this.renderInvoice=renderInvoice;',context);
  context.renderInvoice({amount:'10.0000000',asset:'USDC',asset_issuer:'ISSUER',destination_address:'DEST',memo:'<img src=x>',expires_at:'2027-01-01T00:00:00Z',api_key:'must-not-print',merchant_id:'private-merchant'});
  const fields=$('invoice-fields').children.map(n=>n.textContent);
