@@ -14,7 +14,7 @@ test('buildSep7Uri supports native and issued assets', () => {
   );
 
   assert.equal(
-    buildSep7Uri({ destination: 'GDESTINATION', amount: '10.50', assetCode: 'EURT', assetIssuer: 'GISSUER', memo: '=cmd|/C calc', memoType: 'text' }),
-    'web+stellar:pay?destination=GDESTINATION&amount=10.50&asset_code=EURT&asset_issuer=GISSUER&memo=%3Dcmd%7C%2FC+calc&memo_type=MEMO_TEXT'
+    buildSep7Uri({ destination_address: 'GDESTINATION', amount: '10.50', asset: 'EURT', asset_issuer: 'GISSUER', memo: '=cmd|/C calc', memo_type: 'text' }),
+    'web+stellar:pay?destination=GDESTINATION&amount=10.5&asset_code=EURT&asset_issuer=GISSUER&memo=%3Dcmd%7C%2FC%20calc&memo_type=MEMO_TEXT'
   );
 });
