@@ -32,6 +32,14 @@ connection on every network. If your integration needs the omitted fields,
 either set `WEBHOOK_PAYLOAD_DETAIL=full` or call `GET /v1/payments/:id` with
 your API key.
 
+## Payload versioning
+
+Every event body carries `"schema_version": 1` (an integer). Compatibility policy:
+
+- **Additive changes** (new optional fields, new event types) do **not** bump `schema_version`. Ignore fields you do not recognise, and treat an unrecognised `event` as one to acknowledge with `2xx` and skip.
+- **Breaking changes** (removing or renaming a field, changing a field's type or meaning) bump `schema_version` and are announced in the [CHANGELOG](CHANGELOG.md) before they ship.
+- Receivers should read `schema_version` and log or reject versions they do not understand rather than guessing at the shape. Merchants cannot pin a version today; every delivery uses the current one.
+
 ## Event identity and deduplication
 
 Every webhook body carries a stable, unique event identifier in the `id`
