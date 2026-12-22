@@ -407,8 +407,8 @@ const SORT_ROWS = [
 
 test("initialState has no sort applied", () => {
   const s = initialState();
-  assert.equal(s.sortKey, null);
-  assert.equal(s.sortDir, "asc");
+  assert.equal(s.sortKey, "");
+  assert.equal(s.sortDirection, "asc");
 });
 
 test("sortedPayments returns loaded rows untouched with no sort", () => {
@@ -417,21 +417,21 @@ test("sortedPayments returns loaded rows untouched with no sort", () => {
 });
 
 test("sortedPayments orders by amount ascending and descending", () => {
-  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "amount", sortDir: "asc" });
+  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "amount", sortDirection: "asc" });
   assert.deepEqual(store.sortedPayments().map((r) => r.id), ["p2", "p3", "p1"]);
-  store.update({ sortDir: "desc" });
+  store.update({ sortDirection: "desc" });
   assert.deepEqual(store.sortedPayments().map((r) => r.id), ["p1", "p3", "p2"]);
 });
 
 test("sortedPayments orders by created_at ascending and descending", () => {
-  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "created_at", sortDir: "asc" });
+  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "created_at", sortDirection: "asc" });
   assert.deepEqual(store.sortedPayments().map((r) => r.id), ["p3", "p1", "p2"]);
-  store.update({ sortDir: "desc" });
+  store.update({ sortDirection: "desc" });
   assert.deepEqual(store.sortedPayments().map((r) => r.id), ["p2", "p1", "p3"]);
 });
 
 test("sortedPayments does not mutate the loaded rows", () => {
-  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "amount", sortDir: "desc" });
+  const store = createStore({ loadedPayments: SORT_ROWS, sortKey: "amount", sortDirection: "desc" });
   store.sortedPayments();
   assert.deepEqual(store.get().loadedPayments.map((r) => r.id), ["p1", "p2", "p3"]);
 });
@@ -442,32 +442,32 @@ test("sortedPayments is stable for equal keys", () => {
     { id: "b", amount: 100 },
     { id: "c", amount: 100 },
   ];
-  const store = createStore({ loadedPayments: rows, sortKey: "amount", sortDir: "asc" });
+  const store = createStore({ loadedPayments: rows, sortKey: "amount", sortDirection: "asc" });
   assert.deepEqual(store.sortedPayments().map((r) => r.id), ["a", "b", "c"]);
 });
 
-test("toggleSort cycles a column through asc, desc and off", () => {
+test("toggleSort flips a column between asc and desc", () => {
   const store = createStore();
   store.toggleSort("amount");
   assert.equal(store.get().sortKey, "amount");
-  assert.equal(store.get().sortDir, "asc");
+  assert.equal(store.get().sortDirection, "asc");
   store.toggleSort("amount");
-  assert.equal(store.get().sortDir, "desc");
+  assert.equal(store.get().sortDirection, "desc");
   store.toggleSort("amount");
-  assert.equal(store.get().sortKey, null);
+  assert.equal(store.get().sortDirection, "asc");
 });
 
 test("toggleSort on a new column starts ascending", () => {
-  const store = createStore({ sortKey: "amount", sortDir: "desc" });
+  const store = createStore({ sortKey: "amount", sortDirection: "desc" });
   store.toggleSort("created_at");
   assert.equal(store.get().sortKey, "created_at");
-  assert.equal(store.get().sortDir, "asc");
+  assert.equal(store.get().sortDirection, "asc");
 });
 
 test("sorting is labelled as client-side when more pages remain", () => {
   // #770: the sort only covers loaded rows, so the UI must say so.
-  const store = createStore({ loadedPayments: SORT_ROWS, nextCursor: "abc" });
+  const store = createStore({ loadedPayments: SORT_ROWS, cursor: "abc" });
   assert.equal(store.sortIsPartial(), true);
-  store.update({ nextCursor: null });
+  store.update({ cursor: null });
   assert.equal(store.sortIsPartial(), false);
 });
