@@ -665,7 +665,7 @@ async fn require_admin_secret(
         .fold(0u8, |difference, (left, right)| difference | (left ^ right))
         == 0;
     if !matches {
-        tracing::warn!("metrics authentication failed");
+        tracing::warn!("admin authentication failed");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
@@ -708,6 +708,8 @@ async fn require_metrics_token(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     else {
+        tracing::warn!("metrics authentication failed: missing bearer token");
+        state.auth_metrics.record_failure_metrics_token();
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid metrics token", "code": "unauthorized" })),
@@ -715,13 +717,21 @@ async fn require_metrics_token(
             .into_response();
     };
 
-    // Compare SHA-256 digests in constant time — see `require_admin_secret`
-    // for the rationale (issue #244); the same oracle applies here.
+    // Compare SHA-256 digests without an early exit — see `require_admin_secret`
+    // for the rationale (issue #244). Folding every byte difference keeps the
+    // comparison time independent of where the digests first differ.
     use sha2::{Digest, Sha256};
     let provided_digest = Sha256::digest(provided.as_bytes());
     let configured_digest = Sha256::digest(configured.as_bytes());
 
-    if provided_digest != configured_digest {
+    let matches = provided_digest
+        .iter()
+        .zip(configured_digest.iter())
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0;
+    if !matches {
+        tracing::warn!("metrics authentication failed: invalid token");
+        state.auth_metrics.record_failure_metrics_token();
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid metrics token", "code": "unauthorized" })),
@@ -1154,7 +1164,7 @@ fn set_rate_limit_headers(headers: &mut HeaderMap, limit: u32, remaining: u32, r
 /// probe/operational endpoints that are exempt from rate limiting.
 ///
 /// `None` means the request is completely outside the rate limiter — not even
-/// the generous "default" bucket. `/health`, `/ready`, and `/metrics` are
+/// the generous "default" bucket. `/health` and `/ready` are
 /// cheap, come from a trusted orchestrator rather than the public internet,
 /// and their whole purpose is to stay answerable when the system is under
 /// stress. Sharing a bucket with merchant traffic would mean a load spike that
@@ -1961,7 +1971,7 @@ mod tests {
 
     #[test]
     fn probe_endpoints_bypass_the_rate_limiter() {
-        for path in ["/health", "/ready", "/metrics"] {
+        for path in ["/health", "/ready"] {
             assert_eq!(
                 rate_limited_bucket(&method_req(axum::http::Method::GET, path)),
                 None,
@@ -1970,7 +1980,17 @@ mod tests {
         }
     }
 
-    /// The exemption is scoped to exactly the three probe paths — it must not
+    /// `/metrics` is token-guarded and rate limited, so a wrong `METRICS_TOKEN`
+    /// cannot be brute-forced at line rate (issue #1156).
+    #[test]
+    fn metrics_is_rate_limited() {
+        assert_eq!(
+            rate_limited_bucket(&method_req(axum::http::Method::GET, "/metrics")),
+            Some("default")
+        );
+    }
+
+    /// The exemption is scoped to exactly the two probe paths — it must not
     /// widen into "every GET is exempt", which would silently undo the
     /// per-IP protection on payment enumeration and webhook listing.
     #[test]

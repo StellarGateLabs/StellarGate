@@ -244,6 +244,8 @@ struct AuthMetricsInner {
     failure_invalid_key: AtomicU64,
     /// Requests that failed the key lookup itself (database error).
     failure_internal_error: AtomicU64,
+    /// `GET /metrics` requests with a missing or wrong `METRICS_TOKEN`.
+    failure_metrics_token: AtomicU64,
 }
 
 impl Default for AuthMetricsInner {
@@ -253,6 +255,7 @@ impl Default for AuthMetricsInner {
             failure_missing_key: AtomicU64::new(0),
             failure_invalid_key: AtomicU64::new(0),
             failure_internal_error: AtomicU64::new(0),
+            failure_metrics_token: AtomicU64::new(0),
         }
     }
 }
@@ -283,8 +286,17 @@ impl AuthMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_failure_metrics_token(&self) {
+        self.inner
+            .failure_metrics_token
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // ── Snapshot accessors ────────────────────────────────────────────────
 
+    pub fn failure_metrics_token(&self) -> u64 {
+        self.inner.failure_metrics_token.load(Ordering::Relaxed)
+    }
     pub fn success(&self) -> u64 {
         self.inner.success.load(Ordering::Relaxed)
     }
@@ -1088,6 +1100,10 @@ pub fn render(
     out.push_str(&format!(
         "stellargate_auth_attempts_total{{outcome=\"failure\",reason=\"internal_error\"}} {}\n",
         auth.failure_internal_error()
+    ));
+    out.push_str(&format!(
+        "stellargate_auth_attempts_total{{outcome=\"failure\",reason=\"metrics_token\"}} {}\n",
+        auth.failure_metrics_token()
     ));
 
     // stellargate_rate_limited_total — counter vec by rate-limit bucket
