@@ -103,6 +103,7 @@ async fn setup_state(horizon_url: &str) -> Arc<AppState> {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 
@@ -119,6 +120,7 @@ async fn seed_payment(state: &AppState) -> db::Payment {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )
@@ -509,6 +511,7 @@ async fn unconfigured_gateway_exits_disabled_by_config() {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     });
 
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -584,6 +587,7 @@ async fn multiple_events_in_one_stream_are_all_processed() {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )
@@ -601,6 +605,7 @@ async fn multiple_events_in_one_stream_are_all_processed() {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )

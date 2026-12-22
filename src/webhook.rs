@@ -113,6 +113,42 @@ pub(crate) fn current_timestamp() -> i64 {
 /// Amounts are canonicalized to ensure consistent serialization: "10.00", "10.0",
 /// and "10" all serialize as "10". This handles both new payments (already
 /// canonicalized on write) and any legacy data.
+/// Every event type this gateway dispatches to a merchant's `webhook_url`
+/// (issue #1257). Used to validate an intent's `webhook_events` subscription
+/// list at creation time, so a merchant cannot subscribe to a name that will
+/// never fire — and so an empty list is distinguishable from "all events".
+///
+/// `webhook.test` is deliberately absent: it is fired only by
+/// `POST /v1/webhooks/test` (#1048), which writes no delivery rows and is not
+/// part of an intent's subscription.
+pub const EVENT_TYPES: [&str; 5] = [
+    "payment.completed",
+    "payment.overpaid",
+    "payment.underpaid",
+    "payment.expired",
+    "payment.unexpected",
+];
+
+/// The events an intent is subscribed to, or `None` when it subscribes to all
+/// of them — the default, which is also the behaviour existing receivers were
+/// built against. A stored list that fails to parse is treated as "all
+/// events": a malformed value must fail loud (as an unreadable subscription)
+/// rather than silently muting a merchant's webhook.
+pub fn subscribed_events(payment: &db::Payment) -> Option<Vec<String>> {
+    let raw = payment.webhook_events.as_deref()?;
+    match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(list) => Some(list),
+        Err(e) => {
+            warn!(
+                payment_id = %payment.id,
+                error = %e,
+                "unparsable webhook_events value; delivering all events"
+            );
+            None
+        }
+    }
+}
+
 pub fn build_payload(payment: &db::Payment, event: &str, delta: Option<&str>) -> serde_json::Value {
     // Canonicalize the requested amount
     let canonical_amount = crate::money::parse_stroops(&payment.amount)
@@ -175,6 +211,23 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
     let Some(url) = payment.webhook_url.clone() else {
         return;
     };
+
+    /* Issue #1257: an intent may subscribe to only some events. Skip the
+    dispatch entirely — no delivery row, no attempt, no failure counted — so
+    a merchant who asked only for `payment.completed` never has to handle
+    `payment.underpaid` or an event type introduced later. A `None`
+    subscription means all events, so existing intents keep receiving every
+    event they always have. */
+    if let Some(subscribed) = subscribed_events(payment)
+        && !subscribed.iter().any(|e| e == event)
+    {
+        debug!(
+            payment_id = %payment.id,
+            event,
+            "skipping webhook dispatch: intent is not subscribed to this event"
+        );
+        return;
+    }
 
     let payload = build_payload(payment, event, delta);
     let body = match serde_json::to_vec(&payload) {
@@ -581,6 +634,22 @@ async fn redrive_one(state: &Arc<AppState>, delivery: db::WebhookDelivery) {
     let _ = db::update_webhook_delivery(&state.pool, &delivery.id, outcome, attempt).await;
 }
 
+/// Refresh the delivery-table gauges exported on `/metrics` (issue #1258):
+/// per-status row counts and the age of the oldest claim held for sending.
+///
+/// Failures are logged and swallowed: metrics must never break delivery
+/// handling, and the next tick will retry.
+pub async fn refresh_delivery_metrics(state: &AppState) {
+    match db::webhook_delivery_status_counts(&state.pool).await {
+        Ok(counts) => state.webhook_delivery_state.set_counts(counts),
+        Err(e) => warn!(error = %e, "failed to count webhook deliveries by status"),
+    }
+    match db::oldest_sending_claim_age_secs(&state.pool).await {
+        Ok(age) => state.webhook_delivery_state.set_oldest_sending_claim_age_secs(age),
+        Err(e) => warn!(error = %e, "failed to age the oldest sending webhook claim"),
+    }
+}
+
 /// Background loop that periodically redrives stuck webhook deliveries until
 /// the process shuts down. Runs one pass immediately on startup — before the
 /// first sleep — so a restart repairs any deliveries left `pending`/`failed`
@@ -596,6 +665,12 @@ pub async fn run_redrive_worker(
     );
 
     loop {
+        /* Refresh the delivery-table gauges (issue #1258) before each pass.
+        Riding the redrive worker's tick means one periodic COUNT … GROUP BY
+        per interval with no extra task to supervise, and the snapshot is
+        taken on the same cadence the table's shape can actually change. */
+        refresh_delivery_metrics(&state).await;
+
         match redrive_once(&state).await {
             0 => debug!("redrive: nothing to redrive"),
             n => info!(redriven = n, "redrive tick processed deliveries"),
@@ -827,6 +902,7 @@ mod tests {
             tx_hash: Some("txhash".into()),
             paid_amount: Some("10".into()),
             webhook_url: None,
+            webhook_events: None,
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:01".into(),
             expires_at: "2026-01-01T01:00:00".into(),
@@ -878,6 +954,7 @@ mod tests {
             tx_hash: None,
             paid_amount: Some("5".into()),
             webhook_url: None,
+            webhook_events: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:01:00Z".into(),
             expires_at: "2026-01-01T01:00:00Z".into(),
@@ -1005,5 +1082,50 @@ mod tests {
             timeout_secs: 10,
         };
         assert_ne!(key_a, key_b, "host must be part of the cache key");
+    }
+
+    // ── Event subscription (issue #1257) ─────────────────────────────────
+
+    fn subscribed_payment(webhook_events: Option<&str>) -> db::Payment {
+        let mut p = subscription_base();
+        p.webhook_events = webhook_events.map(str::to_string);
+        p
+    }
+
+    fn subscription_base() -> db::Payment {
+        db::Payment {
+            id: "pay-sub".into(),
+            merchant_id: "m".into(),
+            destination_address: "GDEST".into(),
+            memo: "MEMO".into(),
+            amount: "10".into(),
+            asset: "XLM".into(),
+            asset_issuer: None,
+            status: "pending".into(),
+            webhook_url: Some("https://example.com/hook".into()),
+            webhook_events: None,
+            tx_hash: None,
+            paid_amount: None,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+            expires_at: "later".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
+        }
+    }
+
+    #[test]
+    fn absent_subscription_means_every_event() {
+        // A NULL list keeps the pre-#1257 behaviour: every event dispatches.
+        assert!(subscribed_events(&subscribed_payment(None)).is_none());
+    }
+
+    #[test]
+    fn stored_subscription_list_is_honoured() {
+        let p = subscribed_payment(Some(r#"["payment.completed"]"#));
+        let subscribed = subscribed_events(&p).expect("a stored list must parse");
+        assert_eq!(subscribed, vec!["payment.completed".to_string()]);
     }
 }

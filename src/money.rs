@@ -75,8 +75,67 @@ pub fn parse_stroops(input: &str) -> Option<i64> {
 }
 
 /// Returns `true` if `input` is a valid, strictly-positive Stellar amount.
+///
+/// This is the *lenient* validator: it trims surrounding whitespace and accepts
+/// a missing integer part (`".5"`), a trailing dot (`"5."`) and leading zeros
+/// (`"0005"`), because Horizon may echo amounts in any of those shapes and we
+/// must accept its data as-is. It must **not** be used to validate
+/// caller-supplied request bodies — use [`is_valid_request_amount`] there
+/// (issue #1187).
 pub fn is_valid_amount(input: &str) -> bool {
     parse_stroops(input).is_some()
+}
+
+/// Strict request-input amount format (issue #1187).
+///
+/// API requests describe amounts as plain decimal strings matching
+/// `^(0|[1-9][0-9]*)(\.[0-9]{1,7})?$`: no surrounding whitespace, no sign, no
+/// leading zeros, no bare fraction part, no trailing dot, and at most 7 decimal
+/// places. A zero value is also rejected, since an intent must be payable for a
+/// positive amount.
+///
+/// ```
+/// use stellargate::money::is_valid_request_amount;
+/// assert!(is_valid_request_amount("10"));
+/// assert!(is_valid_request_amount("10.50"));
+/// assert!(is_valid_request_amount("0.5"));
+/// assert!(!is_valid_request_amount("5."));
+/// assert!(!is_valid_request_amount(".5"));
+/// assert!(!is_valid_request_amount("0005"));
+/// assert!(!is_valid_request_amount(" 5"));
+/// ```
+pub fn is_valid_request_amount(input: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+    }
+    // No trim: surrounding whitespace makes the request malformed, not merely
+    // untidy, because the canonicalized amount we echo back would differ from
+    // what the client believes it sent.
+    if input.is_empty() {
+        return false;
+    }
+    let (int_part, frac_part, has_dot) = match input.split_once('.') {
+        Some((i, f)) => (i, f, true),
+        None => (input, "", false),
+    };
+    // A fraction, when present at all, must be 1..=7 plain digits — this is
+    // what rejects both a trailing dot ("5.") and a second dot ("1.2.3",
+    // whose second segment fails the digit test).
+    if !digits(int_part) || (has_dot && !digits(frac_part)) {
+        return false;
+    }
+    if frac_part.len() > MAX_DECIMALS {
+        return false;
+    }
+    // Leading zeros are only valid for an all-zero integer part, which itself
+    // is only meaningful when a non-zero fraction follows ("0.5"). A lone "0"
+    // or "0.00" is a zero amount and must be rejected.
+    let canonical_int = int_part.trim_start_matches('0');
+    if canonical_int.is_empty() {
+        // Zero integer part: the whole value must still be positive.
+        return frac_part.trim_end_matches('0').len() > 0 && frac_part.chars().any(|c| c != '0');
+    }
+    int_part.len() == canonical_int.len() // no leading zeros were stripped
 }
 
 /// Convert a fiat `price` into an asset amount at `rate` (fiat per one unit of
@@ -242,6 +301,31 @@ mod tests {
         // "0.0000000" evaluates to zero stroops, which is non-positive and
         // must be rejected — same rule that rejects "0" or "0.0".
         assert_eq!(parse_stroops("0.0000000"), None);
+    }
+
+    // ── Strict request-input format (issue #1187) ─────────────────────────
+
+    #[test]
+    fn strict_request_format_accepts_documented_forms_only() {
+        for &ok in &["1", "10", "10.5", "10.50", "0.5", "0.0000001", "1.1234567"] {
+            assert!(
+                is_valid_request_amount(ok),
+                "is_valid_request_amount({ok:?}) should be true"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_request_format_rejects_loose_forms() {
+        for &bad in &[
+            "5.", ".5", "0005", " 5", "5 ", "1.2.3", "-1", "+1", "0", "0.0", "0.0000000",
+            "1.00000001", "", "abc", "1e3",
+        ] {
+            assert!(
+                !is_valid_request_amount(bad),
+                "is_valid_request_amount({bad:?}) should be false"
+            );
+        }
     }
 }
 

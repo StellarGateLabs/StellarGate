@@ -98,6 +98,7 @@ async fn make_state(horizon_url: String) -> Arc<AppState> {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 

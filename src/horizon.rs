@@ -2291,6 +2291,7 @@ mod tests {
             asset_issuer: None,
             status: "pending".into(),
             webhook_url: None,
+            webhook_events: None,
             tx_hash: None,
             paid_amount: None,
             created_at: "now".into(),

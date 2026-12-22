@@ -90,6 +90,7 @@ async fn make_state(horizon_url: String) -> Arc<AppState> {
         http_metrics: stellargate::metrics::HttpMetrics::new(),
         payment_metrics: stellargate::metrics::PaymentMetrics::new(),
         task_health: stellargate::TaskHealth::new(),
+            webhook_delivery_state: stellargate::metrics::WebhookDeliveryState::new(),
     })
 }
 
@@ -167,6 +168,7 @@ async fn payment_settles_on_the_cycle_after_a_db_failure() {
             asset: "XLM",
             asset_issuer: None,
             webhook_url: None,
+            webhook_events: None,
             ttl_secs: 3600,
         },
     )
