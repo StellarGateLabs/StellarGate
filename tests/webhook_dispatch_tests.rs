@@ -109,6 +109,7 @@ async fn create_test_payment(state: &AppState, webhook_url: &str) -> db::Payment
             webhook_url: Some(webhook_url),
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await

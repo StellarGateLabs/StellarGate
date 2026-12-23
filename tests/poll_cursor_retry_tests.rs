@@ -142,7 +142,7 @@ async fn mount_three_payments(server: &MockServer) {
 }
 
 async fn payment_status(state: &AppState) -> String {
-    db::find_by_memo_any_status(&state.pool, MEMO)
+    db::find_by_memo_any_status(&state.pool, MEMO, "text")
         .await
         .unwrap()
         .expect("intent must exist")
@@ -170,6 +170,7 @@ async fn payment_settles_on_the_cycle_after_a_db_failure() {
             webhook_url: None,
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await

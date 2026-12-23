@@ -122,6 +122,7 @@ async fn seed_payment(state: &AppState) -> db::Payment {
             webhook_url: None,
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await
@@ -589,6 +590,7 @@ async fn multiple_events_in_one_stream_are_all_processed() {
             webhook_url: None,
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await
@@ -607,6 +609,7 @@ async fn multiple_events_in_one_stream_are_all_processed() {
             webhook_url: None,
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await

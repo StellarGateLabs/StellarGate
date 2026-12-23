@@ -141,7 +141,9 @@ async fn overdue_pending_intent(state: &AppState, webhook_url: Option<&str>) {
             asset: "XLM",
             asset_issuer: None,
             webhook_url,
+            webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await
@@ -157,7 +159,7 @@ async fn overdue_pending_intent(state: &AppState, webhook_url: Option<&str>) {
 }
 
 async fn status_of(state: &AppState) -> String {
-    db::find_by_memo_any_status(&state.pool, MEMO)
+    db::find_by_memo_any_status(&state.pool, MEMO, "text")
         .await
         .unwrap()
         .expect("intent must exist")

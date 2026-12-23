@@ -81,6 +81,7 @@ async fn measures_sustained_payment_creation_throughput() {
                         webhook_url: None,
                         webhook_events: None,
                         ttl_secs: 3600,
+            memo_type: "text",
                     },
                 )
                 .await;

@@ -146,7 +146,9 @@ async fn seed_pending_payment(pool: &db::Db, webhook_url: Option<&str>) -> Strin
             asset: "XLM",
             asset_issuer: None,
             webhook_url,
+            webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await
@@ -388,6 +390,7 @@ async fn single_op_tx_still_works() {
             webhook_url: Some(&webhook_url),
             webhook_events: None,
             ttl_secs: 3600,
+            memo_type: "text",
         },
     )
     .await
