@@ -171,6 +171,7 @@ mod tests {
             price_amount: None,
             quote_rate: None,
             quoted_at: None,
+            memo_type: "text".into(),
         }
     }
 

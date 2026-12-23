@@ -199,6 +199,11 @@ pub struct CreatePaymentRequest {
     /// Event names the intent's `webhook_url` should receive (issue #1257).
     /// `None` means all events; an empty array means none.
     pub webhook_events: Option<Vec<String>>,
+    /// Memo type for the intent. Defaults to `"text"` (8-character hex).
+    /// Set to `"id"` to generate a random u64 numeric memo instead — required
+    /// for custodial exchanges and wallets that only accept numeric MEMO_ID
+    /// entries (issue #1254).
+    pub memo_type: Option<String>,
 }
 
 /// Fiat price block: a 3-letter ISO 4217 currency and a positive amount.
@@ -521,7 +526,7 @@ pub async fn create(
     {
         if let Some(payment) = db::get_payment(&state.pool, &existing_id).await? {
             let view = created_json(&state.pool, &payment, &state.config.network).await?;
-            return Ok(create_response(StatusCode::OK, true, view));
+            return Ok(create_response(StatusCode::OK, true, view, None));
         }
         sqlx::query("DELETE FROM idempotency_keys WHERE merchant_id = ? AND idempotency_key = ?")
             .bind(&merchant_id)
@@ -544,7 +549,7 @@ pub async fn create(
             for _ in 0..50 {
                 if let Some(payment) = db::get_payment(&state.pool, &canonical_id).await? {
                     let view = created_json(&state.pool, &payment, &state.config.network).await?;
-                    return Ok(create_response(StatusCode::OK, true, view));
+                    return Ok(create_response(StatusCode::OK, true, view, None));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -557,6 +562,24 @@ pub async fn create(
     }
 
     let memo = generate_unique_memo(&state.pool).await?;
+
+    /* Issue #1254: when the merchant requests `memo_type: "id"`, generate a
+    random u64 (stored as a decimal string) instead of the default 8-char hex.
+    Only `"text"` and `"id"` are accepted; anything else is a 400. */
+    let requested_memo_type = body.memo_type.as_deref().unwrap_or("text");
+    let (memo, memo_type) = match requested_memo_type {
+        "text" => (memo, "text"),
+        "id" => {
+            let numeric_memo = generate_unique_id_memo(&state.pool).await?;
+            (numeric_memo, "id")
+        }
+        other => {
+            return Err(AppError::bad_request(
+                "invalid_memo_type",
+                format!("memo_type must be 'text' or 'id', got '{other}'"),
+            ));
+        }
+    };
 
     let primary = &pairs[0];
     let stored: &[db::AcceptedPair] = if multi { &pairs } else { &[] };
@@ -573,6 +596,7 @@ pub async fn create(
             webhook_url: body.webhook_url.as_deref(),
             webhook_events: webhook_events.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
+            memo_type,
         },
         quote.as_ref(),
         stored,
@@ -614,7 +638,8 @@ pub async fn create(
     }
 
     let view = created_json(&state.pool, &payment, &state.config.network).await?;
-    Ok(create_response(StatusCode::CREATED, false, view))
+    let location = format!("/v1/payments/{}", payment.id);
+    Ok(create_response(StatusCode::CREATED, false, view, Some(&location)))
 }
 /// Find the configured asset a client's `requested` code refers to.
 ///
@@ -1042,6 +1067,35 @@ fn decode_cursor(raw: &str) -> Option<(String, String)> {
     Some((ts.to_string(), id.to_string()))
 }
 
+/// Build a JSON response with optional `Idempotent-Replayed` and `Location`
+/// headers.
+///
+/// `replayed` sets `Idempotent-Replayed: true` for idempotency cache hits
+/// (issue #1252). `location` sets the `Location` header; for a `201 Created`
+/// response RFC 9110 recommends it so clients and gateways can find the new
+/// resource without re-parsing the body.
+fn create_response(
+    status: StatusCode,
+    replayed: bool,
+    body: Value,
+    location: Option<&str>,
+) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    let headers = response.headers_mut();
+    if replayed {
+        headers.insert(
+            HeaderName::from_static("idempotent-replayed"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    if let Some(loc) = location {
+        if let Ok(val) = HeaderValue::try_from(loc) {
+            headers.insert(axum::http::header::LOCATION, val);
+        }
+    }
+    response
+}
+
 /// Generates an 8-character uppercase-hex `text` memo (32 bits of entropy,
 /// well within Stellar's 28-byte text memo limit) and confirms it hasn't been
 /// used by *any* payment intent before — `memo_exists` checks the entire
@@ -1073,6 +1127,30 @@ async fn generate_unique_memo(pool: &db::Db) -> Result<String, AppError> {
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
         "memo generation failed",
+    ))
+}
+
+/// Generate a unique u64 numeric memo (stored as a decimal string) for
+/// `memo_type: "id"` intents (issue #1254). Uses a random u64 and retries
+/// up to 10 times before giving up — collision probability is negligible at
+/// any realistic payment volume.
+async fn generate_unique_id_memo(pool: &db::Db) -> Result<String, AppError> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    for _ in 0..10 {
+        // Generate a random u64 by hashing a fresh UUID.
+        let mut hasher = DefaultHasher::new();
+        Uuid::new_v4().hash(&mut hasher);
+        let id: u64 = hasher.finish();
+        let memo = id.to_string();
+        if !db::memo_exists(pool, &memo).await? {
+            return Ok(memo);
+        }
+    }
+    Err(AppError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "memo_id generation failed",
     ))
 }
 
@@ -1147,6 +1225,7 @@ fn to_json_with_network(p: &db::Payment, network: &str) -> Value {
         "merchant_id": p.merchant_id,
         "destination_address": p.destination_address,
         "memo": p.memo,
+        "memo_type": p.memo_type,
         "amount": canonical_amount,
         "asset": p.asset,
         "asset_issuer": p.asset_issuer,
@@ -1210,8 +1289,9 @@ fn build_sep7_uri(p: &db::Payment, network: &str) -> String {
         ));
     }
     uri.push_str(&format!(
-        "&memo={}&memo_type=MEMO_TEXT",
-        sep7_encode(&p.memo)
+        "&memo={}&memo_type={}",
+        sep7_encode(&p.memo),
+        if p.memo_type == "id" { "MEMO_ID" } else { "MEMO_TEXT" }
     ));
     if network != "public" {
         let passphrase = if network == "testnet" {
@@ -1546,6 +1626,7 @@ mod tests {
             price_amount: None,
             quote_rate: None,
             quoted_at: None,
+            memo_type: "text".into(),
         }
     }
 

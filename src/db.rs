@@ -178,6 +178,21 @@ pub async fn migrate(pool: &Db) -> Result<()> {
         }
     }
 
+    /* `memo_type` (issue #1254): `"text"` for the default 8-character hex memo,
+    `"id"` for a u64 numeric MEMO_ID memo needed by custodial exchanges and
+    wallets that only accept numeric memo inputs. Existing rows default to
+    `"text"`. */
+    let has_memo_type: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('payments') WHERE name = 'memo_type'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_memo_type == 0 {
+        sqlx::query("ALTER TABLE payments ADD COLUMN memo_type TEXT NOT NULL DEFAULT 'text'")
+            .execute(&mut *tx)
+            .await?;
+    }
+
     /* idx_payments_memo duplicates the automatic unique index SQLite creates for
     the UNIQUE constraint on payments.memo (issue #1002). Drop it so every
     insert/update no longer maintains two identical index entries. The unique
@@ -902,6 +917,10 @@ pub struct Payment {
     pub quote_rate: Option<String>,
     /// When the quote was taken, when created with `price`.
     pub quoted_at: Option<String>,
+    /// Memo type for this intent: `"text"` (default, 8-character hex) or
+    /// `"id"` (u64 numeric memo for exchanges/wallets that only accept
+    /// numeric MEMO_ID inputs — issue #1254).
+    pub memo_type: String,
 }
 
 fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
@@ -925,6 +944,7 @@ fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
         price_amount: row.get("price_amount"),
         quote_rate: row.get("quote_rate"),
         quoted_at: row.get::<Option<String>, _>("quoted_at").map(|t| normalize_ts(&t)),
+        memo_type: row.get::<Option<String>, _>("memo_type").unwrap_or_else(|| "text".to_string()),
     }
 }
 
@@ -948,6 +968,8 @@ pub struct NewPayment<'a> {
     /// Seconds from now until the intent expires. The expiry timestamp is
     /// computed by SQLite at insert time as `now + ttl_secs`.
     pub ttl_secs: i64,
+    /// Memo type: `"text"` (default) or `"id"` (issue #1254).
+    pub memo_type: &'a str,
 }
 
 /// The fiat quote an intent was priced at, persisted alongside it.
@@ -1025,11 +1047,11 @@ pub async fn create_payment_with_pairs(
     let row = sqlx::query(
         "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer,
                                webhook_url, webhook_events, expires_at,
-                               price_currency, price_amount, quote_rate, quoted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?), ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+                               price_currency, price_amount, quote_rate, quoted_at, memo_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?), ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?)
          RETURNING id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                    webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                   price_currency, price_amount, quote_rate, quoted_at",
+                   price_currency, price_amount, quote_rate, quoted_at, memo_type",
     )
     .bind(new.id)
     .bind(new.merchant_id)
@@ -1044,6 +1066,7 @@ pub async fn create_payment_with_pairs(
     .bind(quote.map(|q| q.currency.as_str()))
     .bind(quote.map(|q| q.price_amount.as_str()))
     .bind(quote.map(|q| q.rate.as_str()))
+    .bind(new.memo_type)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -1116,7 +1139,7 @@ pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments WHERE id = ?",
     )
     .bind(id)
@@ -1154,7 +1177,7 @@ pub async fn list_payments(
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -1215,7 +1238,7 @@ pub async fn list_payments_keyset(
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -1263,7 +1286,7 @@ pub async fn list_pending(pool: &Db) -> Result<Vec<Payment>> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1313,7 +1336,7 @@ pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> 
     let overdue = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1348,17 +1371,19 @@ pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> 
     Ok(expired)
 }
 
-pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Payment>> {
+pub async fn find_pending_by_memo(pool: &Db, memo: &str, memo_type: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE memo = ?
+           AND memo_type = ?
            AND status IN ('pending', 'underpaid')
            AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')",
     )
     .bind(memo)
+    .bind(memo_type)
     .fetch_optional(pool)
     .await?;
 
@@ -1369,19 +1394,24 @@ pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Paymen
 /// payments arriving after an intent has already been settled or expired.
 /// Such payments must still be recorded and reported to the merchant (issue
 /// #232), even though the intent's terminal status must not change.
-pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Payment>> {
+pub async fn find_by_memo_any_status(pool: &Db, memo: &str, memo_type: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, webhook_events, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
+                price_currency, price_amount, quote_rate, quoted_at, memo_type
          FROM payments
          WHERE memo = ?
+           AND memo_type = ?
          ORDER BY created_at DESC
          LIMIT 1",
     )
     .bind(memo)
+    .bind(memo_type)
     .fetch_optional(pool)
     .await?;
+
+    Ok(row.as_ref().map(row_to_payment))
+}
 
     Ok(row.as_ref().map(row_to_payment))
 }
@@ -2791,6 +2821,7 @@ mod tests {
             webhook_url: None,
             webhook_events: None,
             ttl_secs,
+            memo_type: "text",
         }
     }
 
@@ -2870,7 +2901,7 @@ mod tests {
             .await
             .expect("payment should transition to underpaid");
 
-        let found = find_pending_by_memo(&pool, "MEMOP")
+        let found = find_pending_by_memo(&pool, "MEMOP", "text")
             .await
             .expect("find_pending_by_memo should succeed")
             .expect("a pending intent should exist for memo MEMOP");
@@ -2890,7 +2921,7 @@ mod tests {
             .expect("marking the payment underpaid should succeed");
 
         assert!(
-            find_pending_by_memo(&pool, "MEMOX")
+            find_pending_by_memo(&pool, "MEMOX", "text")
                 .await
                 .expect("find_pending_by_memo should succeed for the overdue memo")
                 .is_none()
