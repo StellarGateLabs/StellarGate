@@ -28,6 +28,16 @@
       </form>
     </section>
 
+    <section id="provisioning-disabled-notice" class="gate" hidden>
+      <div class="card gate-card">
+        <div class="gate-head">
+          <h1>StellarGate Admin</h1>
+        </div>
+        <p class="error" role="alert">Merchant provisioning is disabled on this gateway.</p>
+        <p class="muted">The <code>ADMIN_PROVISIONING_SECRET</code> environment variable is not set. Set it and restart the gateway to enable the admin tools.</p>
+      </div>
+    </section>
+
     <section id="admin-app" hidden>
       <header class="topbar">
         <div class="brand">

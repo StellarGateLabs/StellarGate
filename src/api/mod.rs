@@ -69,6 +69,13 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct AuthenticatedMerchant(pub String);
 
+/// The ID of the API key that authenticated the request. Inserted by
+/// `auth_middleware` alongside [`AuthenticatedMerchant`]; included in audit
+/// log lines so a leaked key can be traced back to specific actions (issue
+/// #1249).
+#[derive(Clone)]
+pub struct AuthenticatedKeyId(pub String);
+
 /// The scope of the key that authenticated the request. Inserted by
 /// `auth_middleware` alongside [`AuthenticatedMerchant`]; read by
 /// `require_write_scope`.
@@ -566,11 +573,12 @@ async fn auth_middleware(
     };
 
     match db::authenticate_key(&state.pool, &key).await {
-        Ok(Some((merchant_id, scope))) => {
-            tracing::debug!(%source_ip, %merchant_id, "auth succeeded");
+        Ok(Some((merchant_id, key_id, scope))) => {
+            tracing::debug!(%source_ip, %merchant_id, %key_id, "auth succeeded");
             state.auth_metrics.record_success();
             req.extensions_mut()
                 .insert(AuthenticatedMerchant(merchant_id));
+            req.extensions_mut().insert(AuthenticatedKeyId(key_id));
             req.extensions_mut().insert(AuthenticatedKeyScope(scope));
             next.run(req).await
         }

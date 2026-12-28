@@ -358,3 +358,109 @@ function handleWebhook(rawBody, headers, secret) {
   switch (event) {
     case "payment.completed":
       console.log("Payment completed:", payload.payment_id);
+
+## Delivery State Machine
+
+Every webhook event is stored as a row in `webhook_deliveries`. The row moves
+through four states; the diagram below shows every possible transition.
+
+```
+                    ┌─────────┐
+  event emitted ──► │ pending │
+                    └────┬────┘
+                         │  redrive worker or manual redeliver
+                         │  claims the row (sets claimed_at)
+                         ▼
+                    ┌─────────┐
+                    │ sending │  ◄─── stale-claim recovery resets here
+                    └────┬────┘       (claimed_at older than grace window)
+                         │
+              ┌──────────┴──────────┐
+       2xx    │                     │  non-2xx / network error
+              ▼                     ▼
+         ┌───────────┐       ┌────────┐
+         │ delivered │       │ failed │ ◄── attempts exhausted
+         └───────────┘       └────┬───┘
+                                  │
+                    acknowledged_at set ──► eligible for retention
+                    (NULL = compacted, not deleted)
+```
+
+### States
+
+| State | Meaning |
+|---|---|
+| `pending` | Row created; delivery has not been attempted yet, or the row was reset after a stale-claim recovery. |
+| `sending` | A worker has claimed the row (`claimed_at` written). An outbound HTTP request is in flight. |
+| `delivered` | The receiver returned a `2xx` response. Terminal. |
+| `failed` | All automatic retry attempts are exhausted and every attempt was rejected or timed out. Terminal. |
+
+### Which component performs each transition
+
+| Transition | Component |
+|---|---|
+| created → `pending` | Inline dispatch path (`webhook::dispatch`), immediately after the payment reaches a terminal state. |
+| `pending` → `sending` | Redrive worker (`webhook::redrive_once`) on its periodic tick, or the manual-redeliver endpoint (`POST /v1/payments/:id/webhooks/:delivery_id/redeliver`). Both write `claimed_at = now()` atomically before sending. |
+| `sending` → `delivered` | Same worker/handler, on a `2xx` response. Clears `claimed_at`, increments `attempts`. |
+| `sending` → `pending` (or `failed`) | Same worker/handler, on a non-`2xx` response or network error. If `attempts < webhook_redrive_max_attempts`, the row goes back to `pending` for the next tick; once the limit is reached it moves to `failed`. |
+| `sending` → `pending` (stale-claim recovery) | Redrive worker: a row that has been `sending` for longer than `WEBHOOK_REDRIVE_GRACE_SECS` (default 60 s) is treated as abandoned by a crashed worker. Its `claimed_at` is cleared and it re-enters the `pending` pool. |
+
+### Key columns
+
+| Column | Purpose |
+|---|---|
+| `attempts` | Number of automatic redrive attempts made. The redrive worker stops scheduling retries once this reaches `WEBHOOK_REDRIVE_MAX_ATTEMPTS` (default 8). |
+| `manual_attempts` | Number of times the delivery was triggered by `POST .../redeliver`. Never read by the redrive worker; the two budgets are independent (issue #235). |
+| `claimed_at` | Set to the current time when a worker claims the row (`sending`). Cleared on any terminal write. Used for stale-claim detection: if `claimed_at` is older than the grace window the redrive worker treats the row as abandoned and resets it. |
+| `acknowledged_at` | Set by the acknowledge endpoint. A `failed` row with `acknowledged_at IS NOT NULL` is eligible for ordinary retention (deleted after `WEBHOOK_DELIVERY_RETENTION_DAYS`). A `failed` row with `acknowledged_at IS NULL` is **compacted** instead — `payload` is cleared but the row survives indefinitely as an audit trail (issue #319). |
+| `last_attempt` | Timestamp of the most recent send attempt. Used by the retention worker to measure row age from the last activity rather than from `created_at` (issue #999). |
+
+### Retention rules
+
+| Row state | acknowledged_at | Outcome after `WEBHOOK_DELIVERY_RETENTION_DAYS` |
+|---|---|---|
+| `delivered` | n/a | Deleted. |
+| `failed` | set | Deleted. |
+| `failed` | NULL (unacknowledged) | **Compacted**: `payload` is cleared, row kept indefinitely. |
+| `pending` | n/a | Exempt — the redrive worker still owns it; it will eventually move to `delivered` or `failed`. |
+| `sending` | n/a | Exempt — a worker holds a live claim; treated as `pending` for retention purposes. |
+
+Retention age is measured from `COALESCE(last_attempt, created_at)`, not from
+`created_at`, so a row that was retried for days and finally settled today is
+not swept on the next tick just because it was created more than
+`WEBHOOK_DELIVERY_RETENTION_DAYS` ago.
+
+## Webhook Delivery Management
+
+The delivery listing and manual-redeliver endpoints require your merchant API key.
+
+### List deliveries
+
+```
+GET /v1/payments/:payment_id/webhooks
+```
+
+Returns all delivery rows for the payment, newest first. Each row includes
+`status`, `attempts`, `manual_attempts`, `last_attempt`, `created_at`,
+`acknowledged_at`, and `event_type`.
+
+### Manual redeliver
+
+```
+POST /v1/payments/:payment_id/webhooks/:delivery_id/redeliver
+```
+
+Sends the stored payload to the original URL immediately, regardless of the
+row's current status. The attempt is counted in `manual_attempts` and does not
+consume the automatic retry budget (`attempts`). A `delivered` row that is
+redelivered manually stays `delivered` even if the forced attempt fails.
+
+### Acknowledge a failed delivery
+
+```
+POST /v1/payments/:payment_id/webhooks/:delivery_id/acknowledge
+```
+
+Sets `acknowledged_at` on a `failed` row, marking it as reviewed. Once
+acknowledged, the row becomes eligible for deletion by the retention worker
+rather than being compacted.

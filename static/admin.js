@@ -31,8 +31,18 @@
     if (generation !== revision) throw new Error("Session ended.");
     let result = null;
     try { result = await response.json(); } catch (_) { /* empty error body */ }
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
       signOut(); throw new Error(result && result.error || "Admin secret rejected. Please sign in again.");
+    }
+    if (response.status === 403 && result && result.code === "provisioning_disabled") {
+      // Hide the sign-in form and show a persistent banner instead of cycling back to the form.
+      $("admin-gate").hidden = true;
+      const banner = $("provisioning-disabled-notice");
+      if (banner) banner.hidden = false;
+      throw new Error("Merchant provisioning is disabled on this gateway (ADMIN_PROVISIONING_SECRET is not set).");
+    }
+    if (response.status === 403) {
+      signOut(); throw new Error(result && result.error || "Access denied.");
     }
     if (!response.ok) throw new Error(result && (result.error || result.code) || "Request failed (" + response.status + ").");
     return result;
@@ -91,6 +101,25 @@
     revision++; $("admin-gate").hidden = true; $("admin-app").hidden = false;
     $("admin-status").textContent = "Enter a merchant ID to verify your secret and list keys."; $("merchant-id").focus();
   });
+
+  // On load, probe the admin endpoint with no secret to detect provisioning_disabled early.
+  // A 403 provisioning_disabled means we should show the disabled notice instead of the login form.
+  (async () => {
+    try {
+      const response = await fetch("/v1/merchants", {
+        method: "GET", credentials: "omit", cache: "no-store",
+        headers: { "Accept": "application/json" },
+      });
+      if (response.status === 403) {
+        let result = null;
+        try { result = await response.json(); } catch (_) {}
+        if (result && result.code === "provisioning_disabled") {
+          $("admin-gate").hidden = true;
+          $("provisioning-disabled-notice").hidden = false;
+        }
+      }
+    } catch (_) { /* network error — leave the form visible so the user can try */ }
+  })();
   $("merchant-form").addEventListener("submit", event => {
     event.preventDefault(); hideKey(); merchant = null; $("issue-form").hidden = true;
     const id = $("merchant-id").value.trim(); if (id) run(() => list(id));
