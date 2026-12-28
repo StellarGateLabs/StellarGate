@@ -1,0 +1,29 @@
+meta {
+  name: List payment intents
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{base_url}}/v1/payments
+  body: none
+  auth: none
+}
+
+params:query {
+  status: pending
+  limit: 20
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("items is array", function() {
+    expect(res.getBody().items).to.be.an("array");
+  });
+}

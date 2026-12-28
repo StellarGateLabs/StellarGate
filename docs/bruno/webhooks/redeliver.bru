@@ -1,0 +1,21 @@
+meta {
+  name: Redeliver webhook
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{base_url}}/v1/payments/{{payment_id}}/webhooks/{{delivery_id}}/redeliver
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+}
+
+tests {
+  test("status 202", function() {
+    expect(res.getStatus()).to.equal(202);
+  });
+}

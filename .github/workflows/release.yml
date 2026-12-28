@@ -281,9 +281,61 @@ jobs:
           path: dist/stellargate.cdx.json
           retention-days: 1
 
+  # Generate the TypeScript client from openapi.yaml, build it, and publish to
+  # npm. The generated src/schema.d.ts is also attached to the GitHub release
+  # so integrators can pin to a specific version without npm.
+  typescript-client:
+    name: publish TypeScript client
+    needs: [version-check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write  # needed for npm provenance
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Generate types from openapi.yaml
+        run: npm run generate
+        working-directory: client
+
+      - name: Build client package
+        run: npm run build
+        working-directory: client
+
+      - name: Set package version from tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          npm version "$version" --no-git-tag-version
+        working-directory: client
+
+      - name: Pack for release attachment
+        run: npm pack --pack-destination ../dist-npm
+        working-directory: client
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: dist-npm/*.tgz
+          retention-days: 1
+
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+        working-directory: client
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
   publish:
     name: publish release
-    needs: [binaries, image, sbom]
+    needs: [binaries, image, sbom, typescript-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -297,6 +349,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: sbom
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
           path: dist
 
       - uses: softprops/action-gh-release@v2

@@ -1,0 +1,30 @@
+meta {
+  name: List webhook deliveries
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/v1/payments/{{payment_id}}/webhooks
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+}
+
+script:post-response {
+  if (res.getStatus() === 200) {
+    var items = res.getBody().items;
+    if (items && items.length > 0) {
+      bru.setVar("delivery_id", items[0].id);
+    }
+  }
+}
+
+tests {
+  test("status 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

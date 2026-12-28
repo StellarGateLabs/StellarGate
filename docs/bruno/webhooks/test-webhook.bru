@@ -1,0 +1,28 @@
+meta {
+  name: Send test webhook
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{base_url}}/v1/webhooks/test
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{api_key}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "url": "https://your-app.example.com/webhook"
+  }
+}
+
+tests {
+  test("status 200 or 202", function() {
+    expect([200, 202]).to.include(res.getStatus());
+  });
+}
