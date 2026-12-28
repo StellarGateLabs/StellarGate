@@ -237,27 +237,32 @@ pub enum Verdict {
 }
 
 impl HorizonPayment {
-    /// The transaction's memo, but only when Horizon reports it as `memo_type:
-    /// "text"`.
+    /// The transaction's memo, returned as `(value, memo_type)` when the type
+    /// is one the gateway recognises: `"text"` (default hex memos) or `"id"`
+    /// (u64 numeric memos for custodial exchanges — issue #1254).
     ///
-    /// We generate text memos exclusively (see [`crate::api::payments`]).
-    /// Stellar transactions can instead carry a `memo_id` (u64) or
-    /// `memo_hash`/`memo_return` (32-byte) memo, and Horizon still populates
-    /// the JSON `memo` field for those — as a decimal string or base64,
-    /// respectively. A `memo_id` consisting only of digits could coincide
-    /// with one of our hex memos as plain text, so the type must be checked;
-    /// otherwise an unrelated `memo_id` payment could be mistaken for one of
-    /// ours.
+    /// A `memo_id` consisting only of digits could coincide with one of our
+    /// text memos as plain text, so the type must always be propagated to the
+    /// DB lookup; only an intent created with `memo_type: "id"` will match a
+    /// numeric memo on-chain (and vice-versa).
     ///
-    /// The text is normalised with [`normalize_memo`]: payers often type the
-    /// memo by hand, so surrounding whitespace and lower case must not stop a
-    /// real payment from matching its intent (issue #981).
-    fn memo(&self) -> Option<String> {
+    /// The text value is normalised with [`normalize_memo`]: payers often type
+    /// the memo by hand, so surrounding whitespace and lower case must not stop
+    /// a real payment from matching its intent (issue #981). Numeric memo_id
+    /// values are stored and compared as decimal strings without normalisation.
+    fn memo(&self) -> Option<(String, String)> {
         let t = self.transaction.as_ref()?;
-        if t.memo_type.as_deref() != Some("text") {
-            return None;
+        match t.memo_type.as_deref() {
+            Some("text") => {
+                let value = normalize_memo(t.memo.as_deref()?)?;
+                Some((value, "text".to_string()))
+            }
+            Some("id") => {
+                let value = t.memo.as_deref()?.to_string();
+                Some((value, "id".to_string()))
+            }
+            _ => None,
         }
-        normalize_memo(t.memo.as_deref()?)
     }
 
     /// Whether the transaction that carried this payment is known to have
@@ -370,8 +375,10 @@ pub fn matches_intent(payment: &db::Payment, hp: &HorizonPayment) -> Option<Inte
     if hp.to.as_deref() != Some(payment.destination_address.as_str()) {
         return None;
     }
-    if hp.memo().as_deref() != Some(payment.memo.as_str()) {
-        return None;
+    // Memo value and type must both match (issue #1254).
+    match hp.memo() {
+        Some((ref val, ref typ)) if val == &payment.memo && typ == &payment.memo_type => {}
+        _ => return None,
     }
     /* Only settle against a transaction Horizon reports as successful. Matching
     on type/destination/memo/asset/amount is not enough for money movement: a
@@ -422,8 +429,10 @@ pub fn verify(
     if hp.to.as_deref() != Some(payment.destination_address.as_str()) {
         return None;
     }
-    if hp.memo().as_deref() != Some(payment.memo.as_str()) {
-        return None;
+    // Memo value and type must both match (issue #1254).
+    match hp.memo() {
+        Some((ref val, ref typ)) if val == &payment.memo && typ == &payment.memo_type => {}
+        _ => return None,
     }
     /* Only settle against a transaction Horizon reports as successful. Matching
     on type/destination/memo/asset/amount is not enough for money movement: a
@@ -1361,20 +1370,20 @@ pub async fn reconcile_payment(state: &Arc<AppState>, hp: &HorizonPayment) -> an
         return Ok(false);
     }
 
-    let memo = match hp.memo() {
+    let (memo, memo_type) = match hp.memo() {
         Some(m) => m,
         None => return Ok(false),
     };
 
     // Fast path: find a still-active (pending/underpaid) intent.
-    if let Some(payment) = db::find_pending_by_memo(&state.pool, &memo).await? {
+    if let Some(payment) = db::find_pending_by_memo(&state.pool, &memo, &memo_type).await? {
         return reconcile_active_payment(state, hp, payment).await;
     }
 
     // Slow path: the memo matched no active intent. Check whether it matches a
     // terminal one — a customer who pays after completion/expiry has lost real
     // funds that the gateway is the only component that can see (issue #232).
-    if let Some(payment) = db::find_by_memo_any_status(&state.pool, &memo).await? {
+    if let Some(payment) = db::find_by_memo_any_status(&state.pool, &memo, &memo_type).await? {
         /* Still `pending`/`underpaid` here means the intent is past `expires_at`
         (the fast path skips those) but the sweeper has not expired it yet
         (issue #979). */
@@ -2286,6 +2295,7 @@ mod tests {
             merchant_id: "m".into(),
             destination_address: "GGATEWAY".into(),
             memo: "MEMO1234".into(),
+            memo_type: "text".into(),
             amount: amount.into(),
             asset: asset.into(),
             asset_issuer: None,
@@ -3025,7 +3035,10 @@ mod tests {
         let page: PaymentsPage =
             serde_json::from_str(body).expect("Horizon payments page JSON should deserialize");
         assert_eq!(page.embedded.records.len(), 1);
-        assert_eq!(page.embedded.records[0].memo().as_deref(), Some("MEMO1234"));
+        assert_eq!(
+            page.embedded.records[0].memo(),
+            Some(("MEMO1234".to_string(), "text".to_string()))
+        );
         assert_eq!(
             page.embedded.records[0].paging_token.as_deref(),
             Some("123456789-1")

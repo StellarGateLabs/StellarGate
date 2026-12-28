@@ -722,6 +722,15 @@ paths:
         "201":
           description: Payment intent created
           headers:
+            Location:
+              description: >-
+                URL of the newly created payment intent, e.g.
+                `/v1/payments/{id}`. RFC 9110 recommends `Location` on `201
+                Created` so HTTP clients and API gateways can find the new
+                resource without parsing the body (issue #1251).
+              schema:
+                type: string
+                example: /v1/payments/550e8400-e29b-41d4-a716-446655440000
             X-RateLimit-Limit:
               $ref: "#/components/headers/XRateLimitLimit"
             X-RateLimit-Remaining:
@@ -2118,6 +2127,7 @@ components:
         - merchant_id
         - destination_address
         - memo
+        - memo_type
         - amount
         - asset
         - status
@@ -2137,8 +2147,20 @@ components:
           example: GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5
         memo:
           type: string
-          description: 8-character memo the user must include in their transaction
+          description: >-
+            Memo value the user must include in their transaction. For
+            `memo_type: "text"` this is an 8-character uppercase hex string;
+            for `memo_type: "id"` it is a decimal u64 string.
           example: A1B2C3D4
+        memo_type:
+          type: string
+          enum: [text, id]
+          description: >-
+            Memo type for this intent. `"text"` (default) uses a standard
+            Stellar MEMO_TEXT; `"id"` uses MEMO_ID (a u64), required for
+            custodial exchanges and wallets that only accept numeric memos
+            (issue #1254).
+          example: text
         amount:
           type: string
           description: Requested amount as a decimal string
@@ -2337,6 +2359,17 @@ components:
             to record the URL without delivering anything to it. The list is
             echoed back on the created intent.
           example: [payment.completed]
+        memo_type:
+          type: string
+          enum: [text, id]
+          description: >-
+            Optional. Defaults to `"text"` (8-character hex memo). Set to
+            `"id"` to generate a random u64 numeric MEMO_ID instead — required
+            for custodial exchanges and wallets that only let users enter a
+            numeric memo (issue #1254). The chosen type is reflected in the
+            response's `memo_type` field and in `payment_uri`'s
+            `memo_type=MEMO_ID` parameter.
+          example: id
 
     ListPaymentsResponse:
       type: object

@@ -123,6 +123,7 @@ async fn create_backdated_pending(
             webhook_url: None,
             webhook_events: None,
             ttl_secs: 365 * 24 * 3600, // long TTL: the sweeper must not race the test
+            memo_type: "text",
         },
     )
     .await
@@ -135,7 +136,7 @@ async fn create_backdated_pending(
         .await
         .unwrap();
 
-    db::find_pending_by_memo(&state.pool, memo)
+    db::find_pending_by_memo(&state.pool, memo, "text")
         .await
         .unwrap()
         .expect("payment must still be pending immediately after creation")
@@ -248,7 +249,7 @@ async fn reused_account_old_open_intent_is_not_skipped() {
          newer, unrelated payments on the same account"
     );
 
-    let payment = db::find_pending_by_memo(&state.pool, MEMO).await.unwrap();
+    let payment = db::find_pending_by_memo(&state.pool, MEMO, "text").await.unwrap();
     assert!(
         payment.is_none(),
         "the intent must no longer be pending once settled"

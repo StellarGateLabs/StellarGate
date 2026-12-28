@@ -910,6 +910,7 @@ mod tests {
             price_amount: None,
             quote_rate: None,
             quoted_at: None,
+            memo_type: "text".into(),
         };
 
         for event in &[
@@ -962,6 +963,7 @@ mod tests {
             price_amount: None,
             quote_rate: None,
             quoted_at: None,
+            memo_type: "text".into(),
         };
 
         let payload = build_payload(&payment, "payment.completed", None);
@@ -1113,6 +1115,7 @@ mod tests {
             price_amount: None,
             quote_rate: None,
             quoted_at: None,
+            memo_type: "text".into(),
         }
     }
 

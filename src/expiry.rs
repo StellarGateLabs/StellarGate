@@ -202,6 +202,7 @@ pub(crate) mod tests {
                 webhook_events: None,
                 // Already overdue: sweep_once must expire it immediately.
                 ttl_secs: -10,
+                memo_type: "text",
             },
         )
         .await
@@ -289,6 +290,7 @@ pub(crate) mod tests {
                 webhook_url: Some(&webhook_url),
                 webhook_events: None,
                 ttl_secs: -10,
+                memo_type: "text",
             },
         )
         .await
@@ -354,6 +356,7 @@ pub(crate) mod tests {
                 webhook_url: Some(&webhook_url),
                 webhook_events: None,
                 ttl_secs: -10,
+                memo_type: "text",
             },
         )
         .await
@@ -396,6 +399,7 @@ pub(crate) mod tests {
                 webhook_url: None,
                 webhook_events: None,
                 ttl_secs: -10,
+                memo_type: "text",
             },
         )
         .await
